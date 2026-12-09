@@ -65,6 +65,10 @@ const canvas = createCanvas({
     },
 });
 
+let resolveInit;
+const initReady = new Promise((resolve) => { resolveInit = resolve; });
+let apply;
+
 session = await joinSession({
     canvases: { definitions: [canvas] },
     interaction: {
@@ -76,9 +80,27 @@ session = await joinSession({
             },
         }],
     },
+    hooks: {
+        handlers: {
+            onUserPromptSubmitted: async () => {
+                try {
+                    await initReady;
+                    if (apply) await apply.onUserPromptSubmitted();
+                } catch (error) {
+                    lastAttempt = { status: "error", source: "onUserPromptSubmitted", error: error.message };
+                    try {
+                        await session?.log(`Startup overrides: ${error.message}`, { level: "error" });
+                    } catch {
+                        // Never block user prompt submission.
+                    }
+                }
+                return undefined;
+            },
+        },
+    },
 });
 
-const apply = createLifecycle({
+apply = createLifecycle({
     session, store, receiptPath: join(artifacts, "receipts", `${session.sessionId}.json`),
     report: async (result) => {
         lastAttempt = result;
@@ -90,8 +112,8 @@ const apply = createLifecycle({
     },
 });
 
-// Listen before reading history so a resume arriving during initialization is
-// not missed. joinSession suppresses its own synthetic resume event by default.
+// Listen before reading history so a resume or external change arriving during
+// initialization is not missed. joinSession suppresses its own synthetic resume event.
 let initialized = false;
 const pendingEvents = [];
 session.on((event) => {
@@ -106,9 +128,11 @@ try {
         ...events, ...pendingEvents.filter((event) => !eventIds.has(event.id)),
     ]);
     initialized = true;
+    resolveInit();
     await initialization;
 } catch (error) {
     initialized = true;
+    resolveInit();
     lastAttempt = { status: "error", error: error.message };
     await session.log(`Startup overrides: ${error.message}`, { level: "error" });
 }

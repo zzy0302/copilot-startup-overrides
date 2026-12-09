@@ -21,10 +21,18 @@ function fakeSession() {
     let mode = "interactive";
     return {
         current, calls, modelOrder,
+        setModeDirect(next) { mode = next; },
         rpc: {
             mode: {
                 get: async () => mode,
-                set: async (input) => { calls.push(input); mode = input.mode; return { status: "changed", modelChanged: false }; },
+                set: async (input) => {
+                    calls.push(input);
+                    if (input.expectedMode && mode !== input.expectedMode) {
+                        return { status: "unchanged", modelChanged: false, modeApplied: false };
+                    }
+                    mode = input.mode;
+                    return { status: "changed", modelChanged: false, modeApplied: true };
+                },
             },
             model: {
                 list: async () => { modelOrder.push("list"); return { list: [] }; },
@@ -41,6 +49,8 @@ function fakeSession() {
 }
 const enabled = (extra = {}) => ({ ...defaults, enabled: true, ...extra });
 const modelEvent = (id, source) => ({ id, type: "session.model_change", data: { source } });
+const modeEvent = (id, previousMode, newMode) => ({ id, type: "session.mode_changed", data: { previousMode, newMode } });
+const promptHookEvent = (id) => ({ id, type: "hook.start", data: { hookType: "userPromptSubmitted", hookInvocationId: id } });
 
 test("fresh sessions warm their catalogue before requireAvailable model switches", async () => {
     const session = fakeSession();
@@ -85,7 +95,7 @@ for (const source of ["startup", "managed_settings"]) {
     });
 }
 
-test("effort-only startup with no selected model waits for resolution, preserving applied mode", async (t) => {
+test("effort-only startup with no selected model waits for resolution; deferred mode applies on first prompt", async (t) => {
     const { store, receiptPath } = await fixture(t);
     await store.save(enabled({ mode: "plan", reasoningEffort: "high" }), "missing");
     const session = fakeSession();
@@ -94,14 +104,238 @@ test("effort-only startup with no selected model waits for resolution, preservin
     const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
     await apply({ type: "session.start", id: "start" });
     assert.equal(reports.at(-1).status, "waiting_for_model");
-    assert.equal(await session.rpc.mode.get(), "plan");
-    assert.deepEqual(session.calls, [{ mode: "plan" }]);
+    assert.equal(reports.at(-1).modePending, true);
+    assert.equal(await session.rpc.mode.get(), "interactive");
+    assert.equal(session.calls.length, 0);
     Object.assign(session.current, { modelId: "resolved", providerId: "copilot" });
     await apply(modelEvent("resolution", "startup"));
     assert.equal(session.current.modelId, "resolved");
     assert.equal(session.current.reasoningEffort, "high");
     assert.equal(session.calls.at(-1).providerId, "copilot");
+    assert.equal(session.calls.filter((call) => call.mode).length, 0);
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "plan");
+    assert.deepEqual(session.calls.filter((call) => call.mode), [{ mode: "plan", expectedMode: "interactive" }]);
+});
+
+test("fresh session.start defers mode to first onUserPromptSubmitted, claims once, and never reapplies on turn 2+", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "gemini-4-neon", mode: "autopilot", reasoningEffort: "high" }), "missing");
+    const session = fakeSession();
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-1" }]);
+    assert.equal(session.current.modelId, "gemini-4-neon");
+    assert.equal(session.current.reasoningEffort, "high");
+    assert.equal(await session.rpc.mode.get(), "interactive");
+    assert.equal(session.calls.filter((call) => call.mode).length, 0);
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "autopilot");
+    assert.deepEqual(session.calls.filter((call) => call.mode), [{ mode: "autopilot", expectedMode: "interactive" }]);
+    assert.equal(reports.at(-1).eventId, "start-1:mode");
+    assert.equal(reports.at(-1).status, "applied");
+    session.setModeDirect("interactive");
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "interactive");
     assert.equal(session.calls.filter((call) => call.mode).length, 1);
+});
+
+test("mode-only fresh session.start reports pending_first_prompt before applying on first prompt", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-mode-only" }]);
+    assert.equal(reports.at(-1).status, "pending_first_prompt");
+    assert.equal(session.calls.length, 0);
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "autopilot");
+    assert.equal(reports.at(-1).status, "applied");
+});
+
+test("external mode change or failed expectedMode precondition skips deferred mode cleanly", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-external" }]);
+    session.setModeDirect("plan");
+    await apply(modeEvent("ext-mode", "interactive", "plan"));
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "plan");
+    assert.equal(session.calls.length, 0);
+    assert.equal(reports.at(-1).status, "skipped_manual_mode");
+
+    const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
+    await store2.save(enabled({ mode: "autopilot" }), "missing");
+    const session2 = fakeSession();
+    session2.setModeDirect("plan");
+    const reports2 = [];
+    const apply2 = createLifecycle({ session: session2, store: store2, receiptPath: receiptPath2, report: async (r) => reports2.push(r) });
+    await apply2.initialize([{ type: "session.start", id: "start-precond" }]);
+    await apply2.onUserPromptSubmitted();
+    assert.equal(await session2.rpc.mode.get(), "plan");
+    assert.deepEqual(session2.calls, [{ mode: "autopilot", expectedMode: "interactive" }]);
+    assert.equal(reports2.at(-1).status, "skipped_manual_mode");
+
+    const { store: store3, receiptPath: receiptPath3 } = await fixture(t);
+    await store3.save(enabled({ mode: "interactive" }), "missing");
+    const session3 = fakeSession();
+    const reports3 = [];
+    const apply3 = createLifecycle({ session: session3, store: store3, receiptPath: receiptPath3, report: async (r) => reports3.push(r) });
+    await apply3.initialize([{ type: "session.start", id: "start-same" }]);
+    await apply3.onUserPromptSubmitted();
+    assert.equal(session3.calls.length, 0);
+    assert.equal(reports3.at(-1).status, "unchanged");
+});
+
+test("deferred mode switch that changes model restores configured model unless user chose model manually", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "gemini-4-neon", mode: "plan", reasoningEffort: "high" }), "missing");
+    const session = fakeSession();
+    const baseSet = session.rpc.mode.set;
+    session.rpc.mode.set = async (input) => {
+        const res = await baseSet(input);
+        if (res.modeApplied) {
+            Object.assign(session.current, { modelId: "dedicated-plan-model", reasoningEffort: "medium" });
+            return { ...res, modelChanged: true };
+        }
+        return res;
+    };
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-plan" }]);
+    assert.equal(session.current.modelId, "gemini-4-neon");
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "plan");
+    assert.equal(session.current.modelId, "gemini-4-neon");
+    assert.equal(session.current.reasoningEffort, "high");
+    assert.equal(reports.at(-1).status, "applied");
+
+    // If user manually picked a model during warmup, do not overwrite it after plan mode switch.
+    const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
+    await store2.save(enabled({ model: "gemini-4-neon", mode: "plan" }), "missing");
+    const session2 = fakeSession();
+    const baseSet2 = session2.rpc.mode.set;
+    session2.rpc.mode.set = async (input) => {
+        const res = await baseSet2(input);
+        if (res.modeApplied) {
+            Object.assign(session2.current, { modelId: "dedicated-plan-model" });
+            return { ...res, modelChanged: true };
+        }
+        return res;
+    };
+    const apply2 = createLifecycle({ session: session2, store: store2, receiptPath: receiptPath2, report: async () => {} });
+    await apply2.initialize([{ type: "session.start", id: "start-plan-manual" }]);
+    session2.current.modelId = "manual-model";
+    await apply2(modelEvent("manual-pick", "model_picker"));
+    const switchCountBefore = session2.calls.filter((call) => call.modelId).length;
+    await apply2.onUserPromptSubmitted();
+    assert.equal(await session2.rpc.mode.get(), "plan");
+    assert.equal(session2.calls.filter((call) => call.modelId).length, switchCountBefore);
+});
+
+test("warmup reload before first prompt keeps deferred mode pending until onUserPromptSubmitted", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    const start = { type: "session.start", id: "start-warmup" };
+    const first = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await first.initialize([start]);
+    assert.equal(session.current.modelId, "target");
+    assert.equal(await session.rpc.mode.get(), "interactive");
+
+    const second = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await second.initialize([start]);
+    assert.equal(await session.rpc.mode.get(), "interactive");
+    assert.equal(session.calls.length, 1);
+    await second.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "autopilot");
+    assert.deepEqual(session.calls.filter((call) => call.mode), [{ mode: "autopilot", expectedMode: "interactive" }]);
+});
+
+test("in-conversation session.start applies immediately on first load and skips mode after reload", async (t) => {
+    for (const prompt of [{ type: "user.message", id: "u1" }, promptHookEvent("h1")]) {
+        const { store, receiptPath } = await fixture(t);
+        await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+        const session = fakeSession();
+        const start = { type: "session.start", id: "start-active" };
+        const first = createLifecycle({ session, store, receiptPath, report: async () => {} });
+        await first.initialize([start, prompt]);
+        assert.equal(await session.rpc.mode.get(), "autopilot");
+        assert.equal(session.current.modelId, "target");
+        assert.deepEqual(session.calls.filter((call) => call.mode), [{ mode: "autopilot", expectedMode: "interactive" }]);
+        session.setModeDirect("interactive");
+        await first.onUserPromptSubmitted();
+        assert.equal(await session.rpc.mode.get(), "interactive");
+
+        // Mid-conversation reload where session.start already had a receipt never reapplies mode.
+        const second = createLifecycle({ session, store, receiptPath, report: async () => {} });
+        await second.initialize([start, prompt]);
+        await second.onUserPromptSubmitted();
+        assert.equal(await session.rpc.mode.get(), "interactive");
+        assert.equal(session.calls.filter((call) => call.mode).length, 1);
+    }
+
+    // First load into an active session.start that already has session.mode_changed skips mode.
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await apply.initialize([
+        { type: "session.start", id: "start-changed" },
+        { type: "user.message", id: "u1" },
+        modeEvent("m1", "interactive", "plan"),
+    ]);
+    assert.equal(session.calls.filter((call) => call.mode).length, 0);
+    assert.equal(session.current.modelId, "target");
+});
+
+test("session.resume applies mode immediately without expectedMode and respects resume-segment mode_changed", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    session.setModeDirect("plan");
+    const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await apply.initialize([
+        { type: "session.start", id: "old-start" },
+        modeEvent("old-mode", "interactive", "plan"),
+        { type: "session.resume", id: "resume-1" },
+    ]);
+    assert.equal(await session.rpc.mode.get(), "autopilot");
+    assert.deepEqual(session.calls.filter((call) => call.mode), [{ mode: "autopilot" }]);
+    assert.equal(session.current.modelId, "target");
+
+    const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
+    await store2.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    const session2 = fakeSession();
+    session2.setModeDirect("plan");
+    const apply2 = createLifecycle({ session: session2, store: store2, receiptPath: receiptPath2, report: async () => {} });
+    await apply2.initialize([
+        { type: "session.resume", id: "resume-2" },
+        modeEvent("resume-mode", "interactive", "plan"),
+    ]);
+    assert.equal(await session2.rpc.mode.get(), "plan");
+    assert.equal(session2.calls.filter((call) => call.mode).length, 0);
+    assert.equal(session2.current.modelId, "target");
+});
+
+test("onUserPromptSubmitted hook catches RPC errors, claims once, and never rejects", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    let calls = 0;
+    session.rpc.mode.set = async () => { calls++; throw new Error("Mode RPC failed"); };
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-err" }]);
+    await assert.doesNotReject(() => apply.onUserPromptSubmitted());
+    assert.equal(reports.at(-1).status, "error");
+    assert.match(reports.at(-1).error, /Mode RPC failed/);
+    await apply.onUserPromptSubmitted();
+    assert.equal(calls, 1);
 });
 
 test("matching startup/managed settings do not issue redundant switches", async (t) => {
@@ -255,13 +489,17 @@ test("startup/resume apply once across duplicate events and provider reload; man
     const start = { type: "session.start", id: "start" };
     const apply = make();
     await Promise.all([apply(start), apply(start)]);
+    await apply.onUserPromptSubmitted();
     session.current.modelId = "manual";
+    session.setModeDirect("interactive");
     await apply({ type: "user.message", id: "turn" });
     await make()(start);
     assert.equal(session.current.modelId, "manual");
+    assert.equal(await session.rpc.mode.get(), "interactive");
     assert.equal(session.calls.length, 2);
     await make()({ type: "session.resume", id: "resume" });
     assert.equal(session.current.modelId, "target");
+    assert.equal(await session.rpc.mode.get(), "plan");
     assert.equal(session.calls.length, 4);
     assert.equal(reports.at(-1).status, "applied");
 });

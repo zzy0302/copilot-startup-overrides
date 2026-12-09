@@ -38,9 +38,11 @@ GitHub Copilot App **用户级扩展**：在会话启动或恢复时尝试一次
 
 扩展采用 eager loading，刻意不提供 request-driven `extension.json`：只在打开配置时才加载的扩展无法处理启动。
 
-`joinSession()` 完成后先订阅启动/恢复与模型变更事件，再读取官方会话事件历史补齐最近一次生命周期。初始化期间收到的事件一并去重合并，避免漏掉延迟解析或用户选择。SDK 自身 join 默认抑制合成 resume 事件，避免递归；不使用逐轮 hook、定时器或用户消息来强制参数。
+`joinSession()` 完成后先订阅启动/恢复与模型/模式变更事件，并注册 `onUserPromptSubmitted` 钩子，再读取官方会话事件历史补齐最近一次生命周期。初始化期间收到的事件一并去重合并，避免漏掉延迟解析或用户选择。SDK 自身 join 默认抑制合成 resume 事件，避免递归；不使用定时器，也不在后续轮次重复强制参数。
 
 每个启动/恢复事件 ID 在用户目录先写入一次性 receipt，再执行 RPC。receipt 同时保存本生命周期的配置快照，保存新配置不会改变尚在解析的目标；关闭总开关则会阻止后续补应用。重复事件、重复加载、重复打开 canvas 都不重试；首次加载到一个尚无 receipt 的现有会话，会补尝试其最近生命周期一次。**因此首次安装时保持默认关闭，先让现有会话加载扩展，再启用配置**，可避免这些现有会话首次加载时补应用。旧版 receipt 没有配置快照时，升级后以当前配置补齐内存中的目标，不重新执行已领取的启动事件。
+
+新建会话预热阶段（`session.start` 且当前生命周期段尚未出现 `user.message` 或 `userPromptSubmitted` 钩子事件）会立即应用 model/effort/context，而将 `mode` 延迟到首次 `onUserPromptSubmitted` 钩子执行（使用独立一次性 receipt `<eventId>:mode` 与 `expectedMode: "interactive"`），避免 Copilot App 前端在 `session_created` 时用草稿框默认 `initialMode` 覆盖早期推送的 mode。仅配置 mode 时，`session.start` 状态为 `pending_first_prompt`。若延迟期间观察到 `session.mode_changed` 或运行时返回 `modeApplied: false`，则尊重外部选择记为 `skipped_manual_mode`；若切到 `plan` 等模式导致模型变化且用户未手动选模，会补应用一次模型参数。第 2 轮及后续提示词直接快速返回，不重设 mode；钩子内异常一律捕获记录，不阻塞发送消息。预热期 reload 仍保留延迟 mode 等待首次提交；`session.resume` 与已进入对话的 `session.start`（首次加载无 receipt 时）均立即应用 mode，若当前生命周期段已有 `session.mode_changed` 则跳过。
 
 新会话的模型目录可能尚未就绪。每次模型应用先等待当前会话的 `session.rpc.model.list()` 完成，再调用带 `requireAvailable: true` 的 `switchTo`，避免把未加载的目录误判成目标模型不可用。
 
@@ -70,7 +72,7 @@ Canvas 服务器仅绑定 `127.0.0.1` 随机端口，API 使用随机 bearer tok
 node --test tests\startup.test.mjs
 ```
 
-无额外依赖。测试覆盖新会话目录预热、延迟启动/托管默认模型补应用、不重复设置 mode、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API 与前端模型目录处理。
+无额外依赖。测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API 与前端模型目录处理。
 
 真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；另一会话首次加载根据 `session.resume` 实际把 reasoning effort 切为 `high`，原 `interactive` mode 保持不变，结果由 `getCurrent` 读回。重复 reload 没有重新应用已领取的生命周期。验收后全局配置恢复关闭和空值。
 
