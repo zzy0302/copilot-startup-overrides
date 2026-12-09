@@ -2,7 +2,7 @@ import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { configStore } from "./store.mjs";
-import { applyConfig, createLifecycle, lifecycleEvent } from "./lifecycle.mjs";
+import { applyConfig, createLifecycle, startupEvent } from "./lifecycle.mjs";
 import { startServer } from "./server.mjs";
 
 const artifacts = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"),
@@ -93,18 +93,20 @@ const apply = createLifecycle({
 // Listen before reading history so a resume arriving during initialization is
 // not missed. joinSession suppresses its own synthetic resume event by default.
 let initialized = false;
-let newestLive;
+const pendingEvents = [];
 session.on((event) => {
-    if (!lifecycleEvent(event)) return;
-    if (!initialized) newestLive = event;
+    if (!startupEvent(event)) return;
+    if (!initialized) pendingEvents.push(event);
     else void apply(event);
 });
 try {
     const events = await session.getEvents();
-    const latest = newestLive || events.findLast(lifecycleEvent);
+    const eventIds = new Set(events.map((event) => event.id));
+    const initialization = apply.initialize([
+        ...events, ...pendingEvents.filter((event) => !eventIds.has(event.id)),
+    ]);
     initialized = true;
-    if (latest) await apply(latest);
-    else throw new Error("No startup/resume event is exposed by this runtime; no settings changed.");
+    await initialization;
 } catch (error) {
     initialized = true;
     lastAttempt = { status: "error", error: error.message };

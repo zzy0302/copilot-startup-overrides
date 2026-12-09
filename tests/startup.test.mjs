@@ -17,17 +17,20 @@ async function fixture(t) {
 function fakeSession() {
     const current = { modelId: "original", contextTier: "long_context", reasoningEffort: "medium" };
     const calls = [];
+    const modelOrder = [];
     let mode = "interactive";
     return {
-        current, calls,
+        current, calls, modelOrder,
         rpc: {
             mode: {
                 get: async () => mode,
                 set: async (input) => { calls.push(input); mode = input.mode; return { status: "changed", modelChanged: false }; },
             },
             model: {
-                getCurrent: async () => ({ ...current }),
+                list: async () => { modelOrder.push("list"); return { list: [] }; },
+                getCurrent: async () => { modelOrder.push("getCurrent"); return { ...current }; },
                 switchTo: async (input) => {
+                    modelOrder.push("switchTo");
                     calls.push(input);
                     Object.assign(current, input);
                     return { status: "success", modelId: input.modelId };
@@ -37,6 +40,187 @@ function fakeSession() {
     };
 }
 const enabled = (extra = {}) => ({ ...defaults, enabled: true, ...extra });
+const modelEvent = (id, source) => ({ id, type: "session.model_change", data: { source } });
+
+test("fresh sessions warm their catalogue before requireAvailable model switches", async () => {
+    const session = fakeSession();
+    delete session.current.modelId;
+    let ready = false;
+    session.rpc.model.list = async () => { ready = true; session.modelOrder.push("list"); return { list: [] }; };
+    const switchTo = session.rpc.model.switchTo;
+    session.rpc.model.switchTo = async (input) => {
+        assert.equal(ready, true, "requireAvailable would otherwise cancel a fresh-session switch");
+        return switchTo(input);
+    };
+    await applyConfig(session, enabled({ model: "gemini-4-neon", reasoningEffort: "high" }));
+    assert.deepEqual(session.modelOrder, ["list", "getCurrent", "switchTo", "getCurrent"]);
+});
+
+for (const source of ["startup", "managed_settings"]) {
+    test(`delayed ${source} model resolution is overridden once without touching mode`, async (t) => {
+        const { store, receiptPath } = await fixture(t);
+        await store.save(enabled({ model: "target", mode: "autopilot", reasoningEffort: "high", contextTier: "default" }), "missing");
+        const session = fakeSession();
+        const reports = [];
+        const make = () => createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+        const apply = make();
+        const start = { type: "session.start", id: "start" };
+        await apply(start);
+        Object.assign(session.current, { modelId: "company-default", reasoningEffort: "medium", contextTier: "long_context" });
+        await session.rpc.mode.set({ mode: "interactive" });
+        const callsBefore = session.calls.length;
+        const event = modelEvent("late-model", source);
+        await apply(event);
+        assert.equal(session.current.modelId, "target");
+        assert.equal(session.current.reasoningEffort, "high");
+        assert.equal(session.current.contextTier, "default");
+        assert.equal(await session.rpc.mode.get(), "interactive");
+        assert.equal(session.calls.length, callsBefore + 1);
+        assert.equal(session.calls.at(-1).mode, undefined);
+        await apply(event);
+        assert.equal(session.calls.length, callsBefore + 1);
+        assert.equal(reports.at(-1).status, "already_attempted");
+        await make().initialize([start, event]);
+        assert.equal(session.calls.length, callsBefore + 1, "provider reload must not replay claimed model events");
+    });
+}
+
+test("effort-only startup with no selected model waits for resolution, preserving applied mode", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ mode: "plan", reasoningEffort: "high" }), "missing");
+    const session = fakeSession();
+    delete session.current.modelId;
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply({ type: "session.start", id: "start" });
+    assert.equal(reports.at(-1).status, "waiting_for_model");
+    assert.equal(await session.rpc.mode.get(), "plan");
+    assert.deepEqual(session.calls, [{ mode: "plan" }]);
+    Object.assign(session.current, { modelId: "resolved", providerId: "copilot" });
+    await apply(modelEvent("resolution", "startup"));
+    assert.equal(session.current.modelId, "resolved");
+    assert.equal(session.current.reasoningEffort, "high");
+    assert.equal(session.calls.at(-1).providerId, "copilot");
+    assert.equal(session.calls.filter((call) => call.mode).length, 1);
+});
+
+test("matching startup/managed settings do not issue redundant switches", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "original", reasoningEffort: "medium" }), "missing");
+    const session = fakeSession();
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply({ type: "session.start", id: "start" });
+    await apply(modelEvent("resolution", "startup"));
+    await apply(modelEvent("managed", "managed_settings"));
+    assert.equal(session.calls.length, 0);
+    assert.equal(reports.at(-1).status, "unchanged");
+});
+
+test("manual sources stop later startup overrides for this lifecycle, including across replay", async (t) => {
+    for (const source of ["model_picker", "model_command", "settings_command", "config_command", "changeboarding_shortcut", "auto_tier_recommendation", "future_user_source"]) {
+        const { store, receiptPath } = await fixture(t);
+        await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+        const session = fakeSession();
+        const make = () => createLifecycle({ session, store, receiptPath, report: async () => {} });
+        const apply = make();
+        const start = { type: "session.start", id: "start" };
+        const startup = modelEvent("early-startup", "startup");
+        const manual = modelEvent("manual", source);
+        const managed = modelEvent("later-managed", "managed_settings");
+        await apply(start);
+        Object.assign(session.current, { modelId: "manual-model" });
+        await apply(manual);
+        await apply(managed);
+        assert.equal(session.current.modelId, "manual-model", source);
+        const callCount = session.calls.length;
+        await make().initialize([start, startup, manual, managed]);
+        assert.equal(session.calls.length, callCount, `history replay after ${source}`);
+        // A genuine new resume starts a new override lifecycle.
+        await apply({ type: "session.resume", id: "new-resume" });
+        assert.equal(session.current.modelId, "target");
+    }
+});
+
+test("first installation replay never overrides a historical manual model or mode selection", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    session.current.modelId = "manual";
+    const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await apply.initialize([
+        { type: "session.start", id: "old-start" },
+        modelEvent("old-default", "startup"),
+        modelEvent("manual", "model_picker"),
+        modelEvent("managed", "managed_settings"),
+    ]);
+    assert.equal(session.calls.length, 0);
+    assert.equal(session.current.modelId, "manual");
+    assert.equal(await session.rpc.mode.get(), "interactive");
+});
+
+test("history coalesces startup defaults and scopes manual choices to the latest lifecycle", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target", mode: "plan" }), "missing");
+    const session = fakeSession();
+    const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    await apply.initialize([
+        { type: "session.start", id: "old-start" },
+        modelEvent("old-manual", "model_picker"),
+        { type: "session.resume", id: "resume" },
+        modelEvent("first-default", "startup"),
+        modelEvent("second-default", "managed_settings"),
+    ]);
+    assert.equal(session.current.modelId, "target");
+    assert.equal(session.calls.filter((call) => call.modelId).length, 1);
+    const { attempts } = JSON.parse(await readFile(receiptPath, "utf8"));
+    assert.deepEqual(Object.keys(attempts), ["resume", "second-default"]);
+});
+
+test("manual selection observed during catalogue warmup cancels the pending override", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target" }), "missing");
+    const session = fakeSession();
+    let releaseList;
+    let listStarted;
+    const started = new Promise((resolve) => listStarted = resolve);
+    session.rpc.model.list = () => {
+        listStarted();
+        return new Promise((resolve) => releaseList = resolve);
+    };
+    const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
+    const applying = apply({ type: "session.start", id: "start" });
+    await started;
+    session.current.modelId = "manual";
+    const observing = apply(modelEvent("manual", "model_picker"));
+    releaseList({ list: [] });
+    await Promise.all([applying, observing]);
+    assert.equal(session.calls.length, 0);
+    assert.equal(session.current.modelId, "manual");
+});
+
+test("own SDK echoes are ignored; delayed work retains the lifecycle configuration snapshot", async (t) => {
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "target" }), "missing");
+    const session = fakeSession();
+    const make = () => createLifecycle({ session, store, receiptPath, report: async () => {} });
+    const apply = make();
+    const start = { type: "session.start", id: "start" };
+    await apply(start);
+    await apply(modelEvent("own", "sdk"));
+    const saved = await store.read();
+    await store.save(enabled({ model: "next-start" }), saved.revision);
+    session.current.modelId = "company-default";
+    await make().initialize([start, modelEvent("resolved", "startup")]);
+    assert.equal(session.current.modelId, "target", "saving must not change the in-flight lifecycle target");
+    await apply(modelEvent("own-again", "sdk"));
+    assert.equal(session.calls.length, 2);
+    const latest = await store.read();
+    await store.save(defaults, latest.revision);
+    session.current.modelId = "company-default";
+    await apply(modelEvent("disabled", "managed_settings"));
+    assert.equal(session.current.modelId, "company-default");
+});
 
 test("disabled defaults make no RPC calls; model and mode are independently optional", async () => {
     const session = fakeSession();

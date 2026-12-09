@@ -100,11 +100,11 @@ export function configStore(path) {
     };
 }
 
-export async function claimLifecycle(path, eventId, source) {
+export async function claimLifecycle(path, eventId, source, details = {}) {
     return withLock(path, async () => {
         const { value } = await readJson(path, { attempts: {} });
         if (Object.hasOwn(value.attempts, eventId)) return false;
-        value.attempts[eventId] = { source, status: "claimed", at: new Date().toISOString() };
+        value.attempts[eventId] = { ...details, source, status: "claimed", at: new Date().toISOString() };
         // Claim before any RPC. A crash may skip an application, never reapply over
         // a user's manual selection when the extension is reloaded.
         await writeJson(path, value);
