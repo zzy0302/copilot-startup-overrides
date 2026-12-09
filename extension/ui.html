@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>启动参数覆盖</title>
+  <link rel="stylesheet" href="ui.css">
+  <script src="ui.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>启动参数覆盖</h1>
+    <p>仅在会话启动或恢复时尝试一次。之后手动切换不会被撤回。空白表示不覆盖。</p>
+    <form id="settings">
+      <label class="toggle"><input id="enabled" type="checkbox"> 启用用户级覆盖</label>
+      <label>模型 ID<input id="model" list="models" maxlength="160" placeholder="不覆盖"><datalist id="models"></datalist></label>
+      <button id="load-models" type="button">读取可用模型</button>
+      <label>模式<select id="mode">
+        <option value="">不覆盖</option><option value="interactive">Interactive</option>
+        <option value="plan">Plan</option><option value="autopilot">Autopilot</option>
+      </select></label>
+      <p class="hint">Autopilot 使用正常模式 RPC；不会自动批准工具、权限或原生确认。</p>
+      <label>Reasoning effort<input id="reasoningEffort" list="efforts" maxlength="160" placeholder="不覆盖；具体取值由模型校验">
+        <datalist id="efforts"><option>none</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></datalist>
+      </label>
+      <label>Context tier<select id="contextTier">
+        <option value="">不覆盖</option><option value="default">Default</option><option value="long_context">Long context</option>
+      </select></label>
+      <div class="buttons"><button type="submit" id="save">保存，下次启动/恢复生效</button><button type="button" id="refresh">重新读取</button></div>
+      <button type="button" id="apply">手动应用已保存配置一次（仅当前会话）</button>
+    </form>
+    <p id="message" role="status" aria-live="polite"></p>
+    <h2>当前会话与应用结果</h2>
+    <pre id="status">正在读取…</pre>
+    <p class="hint">保存不会立即改变当前会话。已启动的其他会话也要等到各自下次恢复。需要压缩确认或宿主处理时，请在 App 原生界面完成；插件不会代为确认。</p>
+  </main>
+</body>
+</html>

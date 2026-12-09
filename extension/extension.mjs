@@ -1,0 +1,112 @@
+import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { configStore } from "./store.mjs";
+import { applyConfig, createLifecycle, lifecycleEvent } from "./lifecycle.mjs";
+import { startServer } from "./server.mjs";
+
+const artifacts = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"),
+    "extensions", "startup-overrides", "artifacts");
+const store = configStore(join(artifacts, "config.json"));
+const servers = new Map();
+let session;
+let lastAttempt = { status: "initializing" };
+const api = {
+    async state() {
+        const [settings, model, mode] = await Promise.all([
+            store.read(), session.rpc.model.getCurrent(), session.rpc.mode.get(),
+        ]);
+        return { ...settings, current: { model, mode }, lastAttempt };
+    },
+    save: (config, revision) => store.save(config, revision),
+    models: () => session.rpc.model.list(),
+    async apply() {
+        const { config } = await store.read();
+        lastAttempt = { source: "manual", ...await applyConfig(session, config) };
+        return api.state();
+    },
+};
+
+const canvas = createCanvas({
+    id: "startup-overrides",
+    displayName: "启动参数覆盖",
+    description: "配置用户级启动/恢复时一次性的模型、模式和推理参数覆盖。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    actions: [
+        { name: "status", description: "读取持久配置、当前真实参数与本次应用结果。", handler: () => api.state() },
+        {
+            name: "save", description: "保存配置；仅用于下次启动/恢复，不立即修改当前会话。",
+            inputSchema: {
+                type: "object", required: ["config", "revision"], additionalProperties: false,
+                properties: { config: { type: "object" }, revision: { type: "string" } },
+            },
+            handler: ({ input }) => api.save(input.config, input.revision),
+        },
+        { name: "models", description: "读取当前会话有权使用的模型目录。", handler: () => api.models() },
+        {
+            name: "apply_once", description: "用户明确要求试用已保存配置时，仅在当前会话手动应用一次；不会开启循环。",
+            handler: () => api.apply(),
+        },
+    ],
+    open: async ({ instanceId }) => {
+        let entry = servers.get(instanceId);
+        if (!entry) {
+            entry = await startServer(api);
+            servers.set(instanceId, entry);
+        }
+        return { title: "启动参数覆盖", url: entry.url };
+    },
+    onClose: async ({ instanceId }) => {
+        const entry = servers.get(instanceId);
+        if (entry) {
+            servers.delete(instanceId);
+            await new Promise((resolve) => entry.server.close(resolve));
+        }
+    },
+});
+
+session = await joinSession({
+    canvases: { definitions: [canvas] },
+    interaction: {
+        commands: [{
+            name: "startup-overrides",
+            description: "打开启动参数覆盖配置",
+            handler: async () => {
+                await session.rpc.canvas.open({ canvasId: "startup-overrides", instanceId: "startup-overrides-settings" });
+            },
+        }],
+    },
+});
+
+const apply = createLifecycle({
+    session, store, receiptPath: join(artifacts, "receipts", `${session.sessionId}.json`),
+    report: async (result) => {
+        lastAttempt = result;
+        if (result.status !== "disabled") {
+            await session.log(`Startup overrides: ${JSON.stringify(result)}`, {
+                level: result.status === "error" ? "error" : "info",
+            });
+        }
+    },
+});
+
+// Listen before reading history so a resume arriving during initialization is
+// not missed. joinSession suppresses its own synthetic resume event by default.
+let initialized = false;
+let newestLive;
+session.on((event) => {
+    if (!lifecycleEvent(event)) return;
+    if (!initialized) newestLive = event;
+    else void apply(event);
+});
+try {
+    const events = await session.getEvents();
+    const latest = newestLive || events.findLast(lifecycleEvent);
+    initialized = true;
+    if (latest) await apply(latest);
+    else throw new Error("No startup/resume event is exposed by this runtime; no settings changed.");
+} catch (error) {
+    initialized = true;
+    lastAttempt = { status: "error", error: error.message };
+    await session.log(`Startup overrides: ${error.message}`, { level: "error" });
+}

@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; --status-bar-color: var(--background-color-default, #fff); }
+body { margin: 0; background: var(--background-color-default, #fff); color: var(--text-color-default, #1f2328); font-family: var(--font-sans, system-ui, sans-serif); font-size: var(--text-body-medium, 14px); line-height: 1.6; }
+main { max-width: 720px; margin: auto; padding: 24px; }
+h1 { font-size: 24px; margin-top: 0; }
+h2 { font-size: 18px; }
+label { display: grid; gap: 6px; margin-top: 16px; font-weight: 600; }
+label.toggle { display: flex; align-items: center; gap: 10px; }
+input:not([type=checkbox]), select, button { font: inherit; color: inherit; background: var(--background-color-default, #fff); border: 1px solid var(--border-color-default, #8c959f); border-radius: 6px; padding: 8px 12px; }
+button { cursor: pointer; margin-top: 12px; }
+button:disabled { opacity: .6; cursor: wait; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--color-focus-outline, #0969da); outline-offset: 2px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+.hint { color: var(--text-color-muted, #636c76); font-size: 12px; }
+pre { overflow-wrap: anywhere; white-space: pre-wrap; border: 1px solid var(--border-color-default, #8c959f); border-radius: 6px; padding: 12px; font-family: var(--font-mono, Consolas, monospace); font-size: 12px; }
+#message { min-height: 24px; }
+#message.error { color: var(--true-color-red, #cf222e); }

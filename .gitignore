@@ -1,0 +1,4 @@
+artifacts/
+*.lock
+*.tmp
+node_modules/
