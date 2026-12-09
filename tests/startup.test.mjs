@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { runInNewContext } from "node:vm";
-import { configStore, defaults, validateConfig, claimLifecycle } from "../extension/store.mjs";
-import { applyConfig, createLifecycle } from "../extension/lifecycle.mjs";
-import { startServer } from "../extension/server.mjs";
+import { configStore, defaults, validateConfig, claimLifecycle } from "../com.github.copilot/extensions/startup-overrides/store.mjs";
+import { applyConfig, createLifecycle } from "../com.github.copilot/extensions/startup-overrides/lifecycle.mjs";
+import { startServer } from "../com.github.copilot/extensions/startup-overrides/server.mjs";
+import { buildSingleFile } from "../scripts/build-single-file.mjs";
 
 async function fixture(t) {
     const dir = await mkdtemp(join(tmpdir(), "startup-overrides-test-"));
@@ -531,7 +532,7 @@ test("invalid configuration is explicit and never silently replaced", async (t) 
 
 test("cross-process concurrent saves are atomic and reject stale revisions", async (t) => {
     const { dir, store } = await fixture(t);
-    const moduleUrl = new URL("../extension/store.mjs", import.meta.url).href;
+    const moduleUrl = new URL("../com.github.copilot/extensions/startup-overrides/store.mjs", import.meta.url).href;
     const configPath = join(dir, "config.json");
     const code = `import {configStore,defaults} from ${JSON.stringify(moduleUrl)};
       try { await configStore(${JSON.stringify(configPath)}).save({...defaults,model:process.argv[1]}, "missing"); }
@@ -625,7 +626,7 @@ test("canvas script renders the actual SDK list shape and reports catalogue erro
     };
     let catalogue = { list: [{ id: "real-model", name: "Real model" }] };
     const requests = [];
-    runInNewContext(await readFile(new URL("../extension/ui.js", import.meta.url), "utf8"), {
+    runInNewContext(await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.js", import.meta.url), "utf8"), {
         location: { hash: "#token" },
         document: { getElementById: get, querySelectorAll: () => [], createElement: element },
         fetch: async (path, options) => {
@@ -645,4 +646,154 @@ test("canvas script renders the actual SDK list shape and reports catalogue erro
     get("load-models").handlers.click();
     await settle();
     assert.match(get("message").textContent, /无法识别/);
+});
+
+test("plugin.json and SKILL.md satisfy Agent Plugins 1.0.0 metadata and eager layout rules", async () => {
+    const manifest = JSON.parse(await readFile(new URL("../plugin.json", import.meta.url), "utf8"));
+    const allowedKeys = new Set([
+        "$schema", "name", "version", "description", "author",
+        "homepage", "repository", "license", "keywords", "extensions",
+    ]);
+    assert.equal(manifest.$schema, "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json");
+    assert.match(manifest.name, /^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/);
+    assert.equal(manifest.name, "startup-overrides");
+    assert.ok(Object.keys(manifest).every((key) => allowedKeys.has(key)), "plugin.json contains disallowed keys");
+    assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.every((k) => typeof k === "string"));
+
+    await assert.rejects(
+        readFile(new URL("../com.github.copilot/extensions/startup-overrides/extension.json", import.meta.url), "utf8"),
+        { code: "ENOENT" },
+    );
+
+    const skill = await readFile(new URL("../skills/startup-overrides/SKILL.md", import.meta.url), "utf8");
+    const frontmatter = skill.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(frontmatter, "SKILL.md must start with YAML frontmatter");
+    assert.match(frontmatter[1], /^name:\s*startup-overrides$/m);
+    assert.match(frontmatter[1], /^description:\s*.+$/m);
+    assert.match(skill, /open_canvas/);
+    assert.match(skill, /apply_once/);
+});
+
+test("single-file bundle is self-contained, passes syntax check, and serves inline assets with auth/CSP", async (t) => {
+    const outDir = await mkdtemp(join(tmpdir(), "startup-overrides-dist-"));
+    const copilotHome = await mkdtemp(join(tmpdir(), "startup-overrides-home-"));
+    t.after(() => Promise.all([
+        rm(outDir, { recursive: true, force: true }),
+        rm(copilotHome, { recursive: true, force: true }),
+    ]));
+
+    const { bundlePath, checksumPath, sha256 } = await buildSingleFile({ outDir });
+    const bundleText = await readFile(bundlePath, "utf8");
+    const checksumText = await readFile(checksumPath, "utf8");
+    assert.equal(checksumText, `${sha256}  extension.mjs\n`);
+
+    const importLines = bundleText.match(/^import\b.+$/gm) || [];
+    assert.ok(importLines.length >= 2);
+    for (const line of importLines) {
+        const specifier = line.match(/from\s+"([^"]+)"/)?.[1];
+        assert.ok(
+            specifier === "@microsoft/copilot-sdk/extension" || specifier?.startsWith("node:"),
+            `Unexpected import in bundle: ${line}`,
+        );
+    }
+    assert.doesNotMatch(bundleText, /from\s+["']\.\.?\//);
+
+    const runNode = (args, env = process.env) => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => stdout += d);
+        child.stderr.on("data", (d) => stderr += d);
+        child.once("error", reject);
+        child.once("exit", (exitCode) => resolve({ exitCode, stdout, stderr }));
+    });
+
+    const syntax = await runNode(["--check", bundlePath]);
+    assert.equal(syntax.exitCode, 0, syntax.stderr);
+
+    const sourceUiHtml = (await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.html", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+    const sourceUiCss = (await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.css", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+    const sourceUiJs = (await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.js", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+
+    const runner = `
+        import { registerHooks } from "node:module";
+        import assert from "node:assert/strict";
+        import { pathToFileURL } from "node:url";
+
+        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" } };
+        globalThis.__mockSdk = {
+            createCanvas(def) { return def; },
+            async joinSession(opts) {
+                state.canvas = opts.canvases.definitions[0];
+                state.hook = opts.hooks.handlers.onUserPromptSubmitted;
+                return {
+                    sessionId: "bundle-smoke",
+                    on() {},
+                    async getEvents() { return [{ id: "start-b1", type: "session.start" }]; },
+                    async log() {},
+                    rpc: {
+                        mode: {
+                            get: async () => state.mode,
+                            set: async (input) => { state.mode = input.mode; return { status: "changed", modelChanged: false, modeApplied: true }; },
+                        },
+                        model: {
+                            list: async () => ({ list: [] }),
+                            getCurrent: async () => ({ ...state.model }),
+                            switchTo: async (input) => { Object.assign(state.model, input); return { status: "success", modelId: input.modelId }; },
+                        },
+                        canvas: { open: async () => ({}) },
+                    },
+                };
+            },
+        };
+        registerHooks({
+            resolve(specifier, ctx, next) {
+                if (specifier === "@microsoft/copilot-sdk/extension") return { url: "mock://sdk", shortCircuit: true };
+                return next(specifier, ctx);
+            },
+            load(url, ctx, next) {
+                if (url === "mock://sdk") {
+                    return {
+                        format: "module",
+                        shortCircuit: true,
+                        source: "export const { joinSession, createCanvas } = globalThis.__mockSdk;",
+                    };
+                }
+                return next(url, ctx);
+            },
+        });
+
+        await import(pathToFileURL(${JSON.stringify(bundlePath)}).href);
+        const opened = await state.canvas.open({ instanceId: "bundle-panel" });
+        const url = new URL(opened.url);
+        const token = url.hash.slice(1);
+        const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+
+        const htmlRes = await fetch(url);
+        const cssRes = await fetch(new URL("ui.css", url));
+        const jsRes = await fetch(new URL("ui.js", url));
+        const unauth = await fetch(new URL("state", url));
+        const auth = await fetch(new URL("state", url), { headers });
+        assert.equal(htmlRes.status, 200);
+        assert.match(htmlRes.headers.get("content-security-policy") || "", /default-src 'self'/);
+        assert.equal(unauth.status, 403);
+        assert.equal(auth.status, 200);
+        const result = {
+            html: await htmlRes.text(),
+            css: await cssRes.text(),
+            js: await jsRes.text(),
+            state: await auth.json(),
+            hasHook: typeof state.hook === "function",
+        };
+        await state.canvas.onClose({ instanceId: "bundle-panel" });
+        process.stdout.write(JSON.stringify(result));
+    `;
+    const exec = await runNode(["--input-type=module", "-e", runner], { ...process.env, COPILOT_HOME: copilotHome });
+    assert.equal(exec.exitCode, 0, exec.stderr);
+    const parsed = JSON.parse(exec.stdout);
+    assert.equal(parsed.html, sourceUiHtml);
+    assert.equal(parsed.css, sourceUiCss);
+    assert.equal(parsed.js, sourceUiJs);
+    assert.equal(parsed.hasHook, true);
+    assert.equal(parsed.state.config.enabled, false);
 });

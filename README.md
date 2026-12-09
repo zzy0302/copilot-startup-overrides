@@ -6,51 +6,56 @@ GitHub Copilot App **用户级扩展**：在会话启动或恢复时尝试一次
 
 ## 安装与入口
 
-### 复制给其他 Copilot App 自动安装与配置（免 `git clone`）
+同一台机器请只选一种安装方式，避免 Agent Plugin 与 `~/.copilot/extensions/startup-overrides/` 同时加载造成重复注册。配置统一保存在 `$COPILOT_HOME/extensions/startup-overrides/artifacts/config.json`（默认 `~/.copilot/extensions/startup-overrides/artifacts/config.json`），更新或切换安装方式不丢失配置。
 
-直接复制下面整段发给另一台电脑或另一个 GitHub Copilot App 即可自动完成安装、校验与配置（若想顺便自动写入默认参数，填好末尾可选参数后再发）：
+### 1. 推荐：Agent Plugin 安装
+
+```bash
+copilot plugin install zzy0302/copilot-startup-overrides
+```
+
+- 更新：`copilot plugin update startup-overrides`
+- 卸载：`copilot plugin uninstall startup-overrides`
+- 自带 `/startup-overrides` Skill 入口，也可直接说「打开启动参数覆盖」或「修改默认启动模型/模式」。
+
+### 2. Copilot App 原生 `install_extension` / 复制自动安装（免 `git clone`）
+
+目录 URL：`https://github.com/zzy0302/copilot-startup-overrides/tree/master/com.github.copilot/extensions/startup-overrides`
+
+直接复制下面整段发给另一台电脑或另一个 Copilot App 即可自动安装与配置（填好末尾可选参数可顺带保存）：
 
 ```text
 请帮我安装并配置 GitHub Copilot App 用户级扩展 startup-overrides。不要执行 git clone。
 
 1. 安装（二选一）：
    - 优先调用内置工具：
-     install_extension({ url: "https://github.com/zzy0302/copilot-startup-overrides/tree/zzy0302-startup-overrides/extension", scope: "user", name: "startup-overrides" })
-   - 若无 install_extension 工具或调用失败，仅从仓库 zzy0302/copilot-startup-overrides（分支 zzy0302-startup-overrides）的 extension/ 目录读取以下 7 个文件：
+     install_extension({ url: "https://github.com/zzy0302/copilot-startup-overrides/tree/master/com.github.copilot/extensions/startup-overrides", scope: "user", name: "startup-overrides" })
+   - 若无 install_extension 或失败，仅从 zzy0302/copilot-startup-overrides（master 分支）的 com.github.copilot/extensions/startup-overrides/ 目录读取 7 个文件：
      extension.mjs, lifecycle.mjs, server.mjs, store.mjs, ui.css, ui.html, ui.js
-     优先使用 gh api 读取（支持私有仓库）：
-     gh api -H "Accept: application/vnd.github.raw" "/repos/zzy0302/copilot-startup-overrides/contents/extension/<文件名>?ref=zzy0302-startup-overrides"
-     若仓库为公开且无 gh，可直接拉取：
-     https://raw.githubusercontent.com/zzy0302/copilot-startup-overrides/zzy0302-startup-overrides/extension/<文件名>
-     将这 7 个文件直接写入用户扩展目录：$COPILOT_HOME/extensions/startup-overrides/（COPILOT_HOME 未设置时为 ~/.copilot/extensions/startup-overrides/，Windows/macOS/Linux 通用）。
-     注意：若 artifacts/config.json 已存在必须原样保留；不要安装 @microsoft/copilot-sdk，不要创建 package.json 或 extension.json；写完后调用 extensions_reload。
+     私有仓库优先：gh api -H "Accept: application/vnd.github.raw" "/repos/zzy0302/copilot-startup-overrides/contents/com.github.copilot/extensions/startup-overrides/<文件名>?ref=master"
+     公开仓库可直接拉取：https://raw.githubusercontent.com/zzy0302/copilot-startup-overrides/master/com.github.copilot/extensions/startup-overrides/<文件名>
+     写入 $COPILOT_HOME/extensions/startup-overrides/（默认 ~/.copilot/extensions/startup-overrides/）；保留已有 artifacts/config.json，不安装 @microsoft/copilot-sdk，不创建 package.json 或 extension.json；完成后调用 extensions_reload。
 
 2. 校验：
-   调用 extensions_manage({ operation: "inspect", name: "startup-overrides" })，确认 user:startup-overrides 状态为 running/ready。
+   调用 extensions_manage({ operation: "inspect", name: "startup-overrides" })，确认 user:startup-overrides 为 running/ready。
 
-3. 打开配置入口并按需保存：
+3. 打开配置面板并按需保存：
    调用 open_canvas({ canvasId: "startup-overrides", instanceId: "startup-overrides-settings", input: {} })。
-   - 若下方可选参数全部留空，仅打开配置面板即可，不要修改配置。
-   - 若下方填写了任意参数，先调用 invoke_canvas_action({ instanceId: "startup-overrides-settings", actionName: "status" }) 获取当前 revision，再调用 invoke_canvas_action({ instanceId: "startup-overrides-settings", actionName: "save", input: { config: { enabled: true, model: "<值或空串>", mode: "<值或空串>", reasoningEffort: "<值或空串>", contextTier: "<值或空串>" }, revision } }) 保存（未填写的字段传 ""）。
+   - 下方参数全部留空时仅打开面板，不改配置。
+   - 填写了任意参数时，先调 invoke_canvas_action({ instanceId: "startup-overrides-settings", actionName: "status" }) 取 revision，再调 save 保存（enabled: true，未填字段传 ""）。
 
-可选启动覆盖参数（留空即不覆盖；全部留空则仅打开面板）：
+可选启动覆盖参数（留空不覆盖）：
 - model:
 - mode:            # interactive | plan | autopilot
 - reasoningEffort: # 如 low | medium | high | xhigh | max
 - contextTier:     # default | long_context
 ```
 
-### 本地仓库脚本安装
+### 3. 单文件 Release 离线安装
 
-需要支持扩展、canvas、session model/mode RPC 的 GitHub Copilot App，以及运行测试用的 Node.js 22+。SDK 由 App 注入，不要自行安装 `@microsoft/copilot-sdk`。
+从 [Releases (`v1.0.0`)](https://github.com/zzy0302/copilot-startup-overrides/releases/tag/v1.0.0) 下载 `extension.mjs`（可对照 `SHA256SUMS.txt` 校验），放入 `$COPILOT_HOME/extensions/startup-overrides/extension.mjs`（默认 `~/.copilot/extensions/startup-overrides/extension.mjs`），在 Copilot App 中调用 `extensions_reload` 即可。
 
-在仓库目录用 PowerShell 执行：
-
-```powershell
-.\install.ps1
-```
-
-默认安装到 `%USERPROFILE%\.copilot\extensions\startup-overrides`；设置了 `COPILOT_HOME` 时遵循该目录，也可使用 `.\install.ps1 -CopilotHome <目录>`。安装只复制列出的代码文件，保留已有用户配置。安装/更新后，在 App 中调用 `extensions_reload`，或重新启动/恢复会话。
+本地仓库脚本安装可执行 `.\install.ps1`；从源码构建单文件产物可执行 `node scripts\build-single-file.mjs`（输出至 `dist/`）。
 
 ### 配置入口与支持参数
 
@@ -106,10 +111,11 @@ Canvas 服务器仅绑定 `127.0.0.1` 随机端口，API 使用随机 bearer tok
 
 ```powershell
 node --test tests\startup.test.mjs
+node scripts\build-single-file.mjs
 ```
 
-无额外依赖，29 项单元测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API 与前端模型目录处理。
+无额外依赖，31 项单元测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API、前端模型目录处理、`plugin.json` / `SKILL.md` 规范与单文件构建产物端到端校验。
 
 真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；新会话的 model / reasoning effort 与首条消息触发的 mode 切换均已实测生效，跨会话 `session.resume` 推理强度覆盖与 reload 不重应用已验证。`contextTier`（`long_context`）、压缩确认分支及完整 App 冷启动尚未在真实宿主单独演练，由模拟 RPC 与跨进程持久化测试覆盖。
 
-正式源码在 `extension` 目录，安装脚本复制到用户扩展目录；不要把它同时放入项目的 `.github/extensions/startup-overrides`，以免与用户级安装发生身份冲突。不要提交 `artifacts`、本机配置、会话数据或 SDK 文件。
+正式源码位于 `com.github.copilot/extensions/startup-overrides/`，Skill 位于 `skills/startup-overrides/SKILL.md`，插件清单位于根目录 `plugin.json`。不要提交 `dist/`、`artifacts/`、本机配置、会话数据或 SDK 文件。

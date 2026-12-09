@@ -8,7 +8,7 @@ const assets = new Map([
     ["/ui.css", ["ui.css", "text/css; charset=utf-8"]],
 ]);
 
-export async function startServer(api) {
+export async function startServer(api, inlineAssets) {
     const token = randomBytes(32).toString("hex");
     const server = createServer(async (req, res) => {
         res.setHeader("Cache-Control", "no-store");
@@ -29,7 +29,10 @@ export async function startServer(api) {
             if (req.method === "GET" && assets.has(url.pathname)) {
                 const [file, type] = assets.get(url.pathname);
                 res.writeHead(200, { "Content-Type": type });
-                return res.end(await readFile(new URL(file, import.meta.url)));
+                const content = inlineAssets && Object.hasOwn(inlineAssets, file)
+                    ? inlineAssets[file]
+                    : await readFile(new URL(file, import.meta.url));
+                return res.end(content);
             }
             const auth = Buffer.from(req.headers.authorization || "");
             const expected = Buffer.from(`Bearer ${token}`);
