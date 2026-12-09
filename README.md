@@ -6,6 +6,42 @@ GitHub Copilot App **用户级扩展**：在会话启动或恢复时尝试一次
 
 ## 安装与入口
 
+### 复制给其他 Copilot App 自动安装与配置（免 `git clone`）
+
+直接复制下面整段发给另一台电脑或另一个 GitHub Copilot App 即可自动完成安装、校验与配置（若想顺便自动写入默认参数，填好末尾可选参数后再发）：
+
+```text
+请帮我安装并配置 GitHub Copilot App 用户级扩展 startup-overrides。不要执行 git clone。
+
+1. 安装（二选一）：
+   - 优先调用内置工具：
+     install_extension({ url: "https://github.com/zzy0302/copilot-startup-overrides/tree/zzy0302-startup-overrides/extension", scope: "user", name: "startup-overrides" })
+   - 若无 install_extension 工具或调用失败，仅从仓库 zzy0302/copilot-startup-overrides（分支 zzy0302-startup-overrides）的 extension/ 目录读取以下 7 个文件：
+     extension.mjs, lifecycle.mjs, server.mjs, store.mjs, ui.css, ui.html, ui.js
+     优先使用 gh api 读取（支持私有仓库）：
+     gh api -H "Accept: application/vnd.github.raw" "/repos/zzy0302/copilot-startup-overrides/contents/extension/<文件名>?ref=zzy0302-startup-overrides"
+     若仓库为公开且无 gh，可直接拉取：
+     https://raw.githubusercontent.com/zzy0302/copilot-startup-overrides/zzy0302-startup-overrides/extension/<文件名>
+     将这 7 个文件直接写入用户扩展目录：$COPILOT_HOME/extensions/startup-overrides/（COPILOT_HOME 未设置时为 ~/.copilot/extensions/startup-overrides/，Windows/macOS/Linux 通用）。
+     注意：若 artifacts/config.json 已存在必须原样保留；不要安装 @microsoft/copilot-sdk，不要创建 package.json 或 extension.json；写完后调用 extensions_reload。
+
+2. 校验：
+   调用 extensions_manage({ operation: "inspect", name: "startup-overrides" })，确认 user:startup-overrides 状态为 running/ready。
+
+3. 打开配置入口并按需保存：
+   调用 open_canvas({ canvasId: "startup-overrides", instanceId: "startup-overrides-settings", input: {} })。
+   - 若下方可选参数全部留空，仅打开配置面板即可，不要修改配置。
+   - 若下方填写了任意参数，先调用 invoke_canvas_action({ instanceId: "startup-overrides-settings", actionName: "status" }) 获取当前 revision，再调用 invoke_canvas_action({ instanceId: "startup-overrides-settings", actionName: "save", input: { config: { enabled: true, model: "<值或空串>", mode: "<值或空串>", reasoningEffort: "<值或空串>", contextTier: "<值或空串>" }, revision } }) 保存（未填写的字段传 ""）。
+
+可选启动覆盖参数（留空即不覆盖；全部留空则仅打开面板）：
+- model:
+- mode:            # interactive | plan | autopilot
+- reasoningEffort: # 如 low | medium | high | xhigh | max
+- contextTier:     # default | long_context
+```
+
+### 本地仓库脚本安装
+
 需要支持扩展、canvas、session model/mode RPC 的 GitHub Copilot App，以及运行测试用的 Node.js 22+。SDK 由 App 注入，不要自行安装 `@microsoft/copilot-sdk`。
 
 在仓库目录用 PowerShell 执行：
@@ -16,7 +52,7 @@ GitHub Copilot App **用户级扩展**：在会话启动或恢复时尝试一次
 
 默认安装到 `%USERPROFILE%\.copilot\extensions\startup-overrides`；设置了 `COPILOT_HOME` 时遵循该目录，也可使用 `.\install.ps1 -CopilotHome <目录>`。安装只复制列出的代码文件，保留已有用户配置。安装/更新后，在 App 中调用 `extensions_reload`，或重新启动/恢复会话。
 
-配置入口：
+### 配置入口与支持参数
 
 - 请 Copilot「打开启动参数覆盖」，对应 `canvasId: startup-overrides`、`extensionId: user:startup-overrides`。
 - 支持扩展 slash command 的宿主中使用 `/startup-overrides`；App 是否把它展示在命令选择器中由宿主决定，canvas 是已验证的入口。
@@ -72,10 +108,8 @@ Canvas 服务器仅绑定 `127.0.0.1` 随机端口，API 使用随机 bearer tok
 node --test tests\startup.test.mjs
 ```
 
-无额外依赖。测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API 与前端模型目录处理。
+无额外依赖，29 项单元测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API 与前端模型目录处理。
 
-真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；另一会话首次加载根据 `session.resume` 实际把 reasoning effort 切为 `high`，原 `interactive` mode 保持不变，结果由 `getCurrent` 读回。重复 reload 没有重新应用已领取的生命周期。验收后全局配置恢复关闭和空值。
-
-mode 三种值、context tier、拒绝及压缩分支有模拟 RPC 回归测试，未在真实宿主上执行模式切换、长上下文切换或压缩确认。当前无可用的浏览器连接，未做像素级/浏览器交互验收；loopback 页面和脚本 HTTP、前端目录逻辑已验证。App 完整退出再启动未单独演练；真实恢复/首次加载和跨进程 receipt 持久化分别验证。
+真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；新会话的 model / reasoning effort 与首条消息触发的 mode 切换均已实测生效，跨会话 `session.resume` 推理强度覆盖与 reload 不重应用已验证。`contextTier`（`long_context`）、压缩确认分支及完整 App 冷启动尚未在真实宿主单独演练，由模拟 RPC 与跨进程持久化测试覆盖。
 
 正式源码在 `extension` 目录，安装脚本复制到用户扩展目录；不要把它同时放入项目的 `.github/extensions/startup-overrides`，以免与用户级安装发生身份冲突。不要提交 `artifacts`、本机配置、会话数据或 SDK 文件。
