@@ -53,25 +53,29 @@ copilot plugin install zzy0302/copilot-startup-overrides
 
 ### 3. 单文件 Release 离线安装
 
-从 [Releases (`v1.0.0`)](https://github.com/zzy0302/copilot-startup-overrides/releases/tag/v1.0.0) 下载 `extension.mjs`（可对照 `SHA256SUMS.txt` 校验），放入 `$COPILOT_HOME/extensions/startup-overrides/extension.mjs`（默认 `~/.copilot/extensions/startup-overrides/extension.mjs`），在 Copilot App 中调用 `extensions_reload` 即可。
+从 [Releases (`v1.1.0`)](https://github.com/zzy0302/copilot-startup-overrides/releases/tag/v1.1.0) 下载 `extension.mjs`（可对照 `SHA256SUMS.txt` 校验），放入 `$COPILOT_HOME/extensions/startup-overrides/extension.mjs`（默认 `~/.copilot/extensions/startup-overrides/extension.mjs`），在 Copilot App 中调用 `extensions_reload` 即可。
 
 本地仓库脚本安装可执行 `.\install.ps1`；从源码构建单文件产物可执行 `node scripts\build-single-file.mjs`（输出至 `dist/`）。
 
 ### 配置入口与支持参数
 
 - 请 Copilot「打开启动参数覆盖」，对应 `canvasId: startup-overrides`、`extensionId: user:startup-overrides`。
-- 支持扩展 slash command 的宿主中使用 `/startup-overrides`；App 是否把它展示在命令选择器中由宿主决定，canvas 是已验证的入口。
-- Canvas 内勾选启用，填入需要覆盖的字段，点击「保存，下次启动/恢复生效」。空白字段保持运行时原行为；关闭开关不会回滚已经应用的参数。
-- 「手动应用已保存配置一次」是显式试用入口，只作用于当前会话，不产生后台循环。未保存的表单内容不会被应用。
+- 支持扩展 slash command 的宿主中使用 `/startup-overrides`；canvas 是已验证的入口。
+- 面板自动拉取当前会话模型目录与 `selectionPolicy`，根据所选模型动态切换 `autoTier`/`fusionTier` 或 `reasoningEffort`/`contextTier` 可选项，保存仅作用于后续会话；「立即应用一次」作用于当前会话且不受启动/恢复开关限制。
 
-模型目录由当前会话的 `session.rpc.model.list()` 提供。模型 ID 允许手填；是否可选、effort 取值和长上下文支持由运行时、账户权益、托管策略最终校验，不会静默换成别的模型。无 model 覆盖时，effort/context 应用于当前已选模型并保留其 provider。未指定 context 时保留当前 tier。
-
-| 字段 | 可选值 |
-|---|---|
-| model | 空白或运行时支持的模型 ID |
-| mode | 空白、`interactive`、`plan`、`autopilot` |
-| reasoning effort | 空白或模型支持的字符串，例如 `low`、`high`；不硬编码未来模型枚举 |
-| context tier | 空白、`default`、`long_context` |
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 总开关 |
+| `applyOnStart` / `applyOnResume` | `true` / `false` | 分别控制新会话启动与会话恢复是否应用 |
+| `model` | `""` | 空白、`auto`、`fusion` 或具体模型 ID |
+| `autoTier` / `fusionTier` | `""` / `""` | Auto/Fusion 档位（互斥；`fusion` 不可配 `autoTier`） |
+| `mode` | `""` | 空白、`interactive`、`plan`、`autopilot` |
+| `reasoningEffort` | `""` | 空白或模型支持的推理强度 |
+| `contextTier` | `""` | 空白、`default`、`long_context` |
+| `overrideModels` | `[]` | 允许被覆盖的源模型 ID 白名单（最多 100 项） |
+| `unmatchedModelBehavior` | `"protect"` | `protect`（保护显式指定模型）或 `override` |
+| `enableLogging` | `false` | 是否写入会话事件日志（默认关闭，`status` 面板始终可读） |
+| `receiptRetentionDays` | `14` | 历史 receipt 自动清理保留天数（`1`–`365`） |
 
 选择 `autopilot` 只调用正常 `session.rpc.mode.set`，**不注册自动批准权限的处理器**，也不批准计划、压缩、文件操作或原生提示。需要宿主接续或确认的结果会报错交回 App 原生界面，不使用其他路径绕过。
 
@@ -80,6 +84,8 @@ copilot plugin install zzy0302/copilot-startup-overrides
 扩展采用 eager loading，刻意不提供 request-driven `extension.json`：只在打开配置时才加载的扩展无法处理启动。
 
 `joinSession()` 完成后先订阅启动/恢复与模型/模式变更事件，并注册 `onUserPromptSubmitted` 钩子，再读取官方会话事件历史补齐最近一次生命周期。初始化期间收到的事件一并去重合并，避免漏掉延迟解析或用户选择。SDK 自身 join 默认抑制合成 resume 事件，避免递归；不使用定时器，也不在后续轮次重复强制参数。
+
+`session.start` 与 `session.resume` 分别受 `applyOnStart`（默认 `true`）和 `applyOnResume`（默认 `false`）控制；对应开关关闭时跳过整个生命周期的延迟模型与模式应用。显式指定模型启动时，按 `overrideModels` 与 `unmatchedModelBehavior`（默认 `protect`）判定：空源模型、命中白名单、`override` 模式，或白名单为空时的延迟 `startup`/`managed_settings` 默认模型允许覆盖；其余情况保护原模型（`skipped_protected_model`），仅跳过模型/档位/effort/context 覆盖而不影响独立的 `mode` 覆盖。
 
 每个启动/恢复事件 ID 在用户目录先写入一次性 receipt，再执行 RPC。receipt 同时保存本生命周期的配置快照，保存新配置不会改变尚在解析的目标；关闭总开关则会阻止后续补应用。重复事件、重复加载、重复打开 canvas 都不重试；首次加载到一个尚无 receipt 的现有会话，会补尝试其最近生命周期一次。**因此首次安装时保持默认关闭，先让现有会话加载扩展，再启用配置**，可避免这些现有会话首次加载时补应用。旧版 receipt 没有配置快照时，升级后以当前配置补齐内存中的目标，不重新执行已领取的启动事件。
 
@@ -99,13 +105,13 @@ receipt 在 RPC 之前落盘，实现**每个启动/恢复或启动模型事件 
 
 ## 配置与并发
 
-全局配置：`$COPILOT_HOME/extensions/startup-overrides/artifacts/config.json`，默认 `$COPILOT_HOME` 为 `~/.copilot`。receipt 位于同目录的 `receipts` 子目录，不随仓库发布；会话 ID 仅用于本地去重。
+全局配置：`$COPILOT_HOME/extensions/startup-overrides/artifacts/config.json`，默认 `$COPILOT_HOME` 为 `~/.copilot`。旧版 v1 配置读取时自动补齐新字段默认值，严格拒绝未知字段与非法类型。receipt 位于同目录 `receipts/` 子目录，启动和保存配置时会在后台自动清理超过 `receiptRetentionDays` 天的旧 `.json` 及超过 1 小时的残留 `.tmp`（跳过当前会话与 `.lock`）。
 
-配置使用临时文件、文件同步与原子 rename，跨进程独占锁及 revision 乐观并发控制。两个面板同时保存时后者会收到冲突错误，必须重新读取再保存，不会悄悄覆盖前者。非法 JSON/字段会明确报错而非恢复默认值。运行时对不可用的模型配置可能在实际应用时才报错。
+配置使用临时文件、文件同步与原子 rename，跨进程独占锁及 revision 乐观并发控制。两个面板同时保存时后者会收到冲突错误，必须重新读取再保存，不会悄悄覆盖前者。非法 JSON/字段会明确报错而非恢复默认值。
 
-Windows 强制终止进程可能留下 `.lock`：先关闭所有相关写入进程，确认是残留锁后，只移除错误信息指定的锁文件。插件不会按超时擅自打断其他写入者。receipt 不应为了测试 reload 而删除，否则可能重应用。
+Windows 强制终止进程可能留下 `.lock`：先关闭所有相关写入进程，确认是残留锁后，只移除错误信息指定的锁文件。
 
-Canvas 服务器仅绑定 `127.0.0.1` 随机端口，API 使用随机 bearer token、Host/Origin 检查和请求大小限制，无 CORS 开放；token 在 canvas URL fragment 中，不作为 HTTP 查询参数发送。关闭 canvas 会关闭对应服务器。配置无远程上报，不读取凭据。
+Canvas 服务器仅绑定 `127.0.0.1` 随机端口，API 使用随机 bearer token、Host/Origin 检查和请求大小限制，无 CORS 开放；token 在 canvas URL fragment 中，不作为 HTTP 查询参数发送。关闭 canvas 会关闭对应服务器。
 
 ## 开发与验证
 
@@ -114,8 +120,8 @@ node --test tests\startup.test.mjs
 node scripts\build-single-file.mjs
 ```
 
-无额外依赖，31 项单元测试覆盖新会话目录预热、预热期 mode 延迟到首次提示词及 `<eventId>:mode` 一次性领取、延迟启动/托管默认模型补应用、外部 `session.mode_changed` / `expectedMode` 保护、切 mode 带模型变化时恢复配置模型、预热期 reload 与对话中会话/resume 行为、无初始模型时等待解析、手动切模及历史回放保护、配置快照、启动/恢复一次、reload 去重、默认不覆盖、非法配置、RPC 拒绝/压缩/队列结果、跨进程并发保存、loopback API、前端模型目录处理、`plugin.json` / `SKILL.md` 规范与单文件构建产物端到端校验。
+无额外依赖，单元测试覆盖 `applyOnStart`/`applyOnResume` 开关、显式模型保护与 `overrideModels`/`unmatchedModelBehavior`、`auto`/`fusion` 档位与 `pendingAutoTier`、`getSelectionPolicy` 动态能力、v1 配置向下兼容、`enableLogging` 开关、过期 receipt 清理、预热期 mode 延迟到首次提示词、延迟启动/托管默认模型补应用、手动切模及历史回放保护、跨进程并发保存、loopback API、`plugin.json`/`SKILL.md` 与单文件构建产物端到端校验。
 
-真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；新会话的 model / reasoning effort 与首条消息触发的 mode 切换均已实测生效，跨会话 `session.resume` 推理强度覆盖与 reload 不重应用已验证。`contextTier`（`long_context`）、压缩确认分支及完整 App 冷启动尚未在真实宿主单独演练，由模拟 RPC 与跨进程持久化测试覆盖。
+真实 App 验收已确认：用户扩展 eager 加载、canvas 打开和 actions 路由成功；新会话的 model / reasoning effort 与首条消息触发的 mode 切换均已实测生效，跨会话 `session.resume` 推理强度覆盖与 reload 不重应用已验证。`contextTier`（`long_context`）、压缩确认分支及完整 App 冷启动由模拟 RPC 与跨进程持久化测试覆盖。
 
 正式源码位于 `com.github.copilot/extensions/startup-overrides/`，Skill 位于 `skills/startup-overrides/SKILL.md`，插件清单位于根目录 `plugin.json`。不要提交 `dist/`、`artifacts/`、本机配置、会话数据或 SDK 文件。

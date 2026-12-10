@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { runInNewContext } from "node:vm";
-import { configStore, defaults, validateConfig, claimLifecycle } from "../com.github.copilot/extensions/startup-overrides/store.mjs";
+import { cleanupExpiredReceipts, configStore, defaults, validateConfig, claimLifecycle } from "../com.github.copilot/extensions/startup-overrides/store.mjs";
 import { applyConfig, createLifecycle } from "../com.github.copilot/extensions/startup-overrides/lifecycle.mjs";
 import { startServer } from "../com.github.copilot/extensions/startup-overrides/server.mjs";
 import { buildSingleFile } from "../scripts/build-single-file.mjs";
@@ -49,7 +49,8 @@ function fakeSession() {
     };
 }
 const enabled = (extra = {}) => ({ ...defaults, enabled: true, ...extra });
-const modelEvent = (id, source) => ({ id, type: "session.model_change", data: { source } });
+const enabledAll = (extra = {}) => ({ ...defaults, enabled: true, applyOnStart: true, applyOnResume: true, unmatchedModelBehavior: "override", ...extra });
+const modelEvent = (id, source, extra = {}) => ({ id, type: "session.model_change", data: { source, ...extra } });
 const modeEvent = (id, previousMode, newMode) => ({ id, type: "session.mode_changed", data: { previousMode, newMode } });
 const promptHookEvent = (id) => ({ id, type: "hook.start", data: { hookType: "userPromptSubmitted", hookInvocationId: id } });
 
@@ -72,6 +73,7 @@ for (const source of ["startup", "managed_settings"]) {
         const { store, receiptPath } = await fixture(t);
         await store.save(enabled({ model: "target", mode: "autopilot", reasoningEffort: "high", contextTier: "default" }), "missing");
         const session = fakeSession();
+        delete session.current.modelId;
         const reports = [];
         const make = () => createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
         const apply = make();
@@ -80,7 +82,7 @@ for (const source of ["startup", "managed_settings"]) {
         Object.assign(session.current, { modelId: "company-default", reasoningEffort: "medium", contextTier: "long_context" });
         await session.rpc.mode.set({ mode: "interactive" });
         const callsBefore = session.calls.length;
-        const event = modelEvent("late-model", source);
+        const event = modelEvent("late-model", source, { newModel: "company-default" });
         await apply(event);
         assert.equal(session.current.modelId, "target");
         assert.equal(session.current.reasoningEffort, "high");
@@ -123,6 +125,7 @@ test("fresh session.start defers mode to first onUserPromptSubmitted, claims onc
     const { store, receiptPath } = await fixture(t);
     await store.save(enabled({ model: "gemini-4-neon", mode: "autopilot", reasoningEffort: "high" }), "missing");
     const session = fakeSession();
+    delete session.current.modelId;
     const reports = [];
     const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
     await apply.initialize([{ type: "session.start", id: "start-1" }]);
@@ -196,6 +199,7 @@ test("deferred mode switch that changes model restores configured model unless u
     const { store, receiptPath } = await fixture(t);
     await store.save(enabled({ model: "gemini-4-neon", mode: "plan", reasoningEffort: "high" }), "missing");
     const session = fakeSession();
+    delete session.current.modelId;
     const baseSet = session.rpc.mode.set;
     session.rpc.mode.set = async (input) => {
         const res = await baseSet(input);
@@ -219,6 +223,7 @@ test("deferred mode switch that changes model restores configured model unless u
     const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
     await store2.save(enabled({ model: "gemini-4-neon", mode: "plan" }), "missing");
     const session2 = fakeSession();
+    delete session2.current.modelId;
     const baseSet2 = session2.rpc.mode.set;
     session2.rpc.mode.set = async (input) => {
         const res = await baseSet2(input);
@@ -242,6 +247,7 @@ test("warmup reload before first prompt keeps deferred mode pending until onUser
     const { store, receiptPath } = await fixture(t);
     await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
     const session = fakeSession();
+    delete session.current.modelId;
     const start = { type: "session.start", id: "start-warmup" };
     const first = createLifecycle({ session, store, receiptPath, report: async () => {} });
     await first.initialize([start]);
@@ -260,7 +266,7 @@ test("warmup reload before first prompt keeps deferred mode pending until onUser
 test("in-conversation session.start applies immediately on first load and skips mode after reload", async (t) => {
     for (const prompt of [{ type: "user.message", id: "u1" }, promptHookEvent("h1")]) {
         const { store, receiptPath } = await fixture(t);
-        await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+        await store.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
         const session = fakeSession();
         const start = { type: "session.start", id: "start-active" };
         const first = createLifecycle({ session, store, receiptPath, report: async () => {} });
@@ -282,7 +288,7 @@ test("in-conversation session.start applies immediately on first load and skips 
 
     // First load into an active session.start that already has session.mode_changed skips mode.
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    await store.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
     const session = fakeSession();
     const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
     await apply.initialize([
@@ -296,7 +302,7 @@ test("in-conversation session.start applies immediately on first load and skips 
 
 test("session.resume applies mode immediately without expectedMode and respects resume-segment mode_changed", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    await store.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
     const session = fakeSession();
     session.setModeDirect("plan");
     const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
@@ -310,7 +316,7 @@ test("session.resume applies mode immediately without expectedMode and respects 
     assert.equal(session.current.modelId, "target");
 
     const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
-    await store2.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    await store2.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
     const session2 = fakeSession();
     session2.setModeDirect("plan");
     const apply2 = createLifecycle({ session: session2, store: store2, receiptPath: receiptPath2, report: async () => {} });
@@ -341,7 +347,7 @@ test("onUserPromptSubmitted hook catches RPC errors, claims once, and never reje
 
 test("matching startup/managed settings do not issue redundant switches", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "original", reasoningEffort: "medium" }), "missing");
+    await store.save(enabledAll({ model: "original", reasoningEffort: "medium" }), "missing");
     const session = fakeSession();
     const reports = [];
     const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
@@ -355,7 +361,7 @@ test("matching startup/managed settings do not issue redundant switches", async 
 test("manual sources stop later startup overrides for this lifecycle, including across replay", async (t) => {
     for (const source of ["model_picker", "model_command", "settings_command", "config_command", "changeboarding_shortcut", "auto_tier_recommendation", "future_user_source"]) {
         const { store, receiptPath } = await fixture(t);
-        await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+        await store.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
         const session = fakeSession();
         const make = () => createLifecycle({ session, store, receiptPath, report: async () => {} });
         const apply = make();
@@ -379,7 +385,7 @@ test("manual sources stop later startup overrides for this lifecycle, including 
 
 test("first installation replay never overrides a historical manual model or mode selection", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target", mode: "autopilot" }), "missing");
+    await store.save(enabledAll({ model: "target", mode: "autopilot" }), "missing");
     const session = fakeSession();
     session.current.modelId = "manual";
     const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
@@ -396,7 +402,7 @@ test("first installation replay never overrides a historical manual model or mod
 
 test("history coalesces startup defaults and scopes manual choices to the latest lifecycle", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target", mode: "plan" }), "missing");
+    await store.save(enabledAll({ model: "target", mode: "plan" }), "missing");
     const session = fakeSession();
     const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
     await apply.initialize([
@@ -414,7 +420,7 @@ test("history coalesces startup defaults and scopes manual choices to the latest
 
 test("manual selection observed during catalogue warmup cancels the pending override", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target" }), "missing");
+    await store.save(enabledAll({ model: "target" }), "missing");
     const session = fakeSession();
     let releaseList;
     let listStarted;
@@ -436,7 +442,7 @@ test("manual selection observed during catalogue warmup cancels the pending over
 
 test("own SDK echoes are ignored; delayed work retains the lifecycle configuration snapshot", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target" }), "missing");
+    await store.save(enabledAll({ model: "target" }), "missing");
     const session = fakeSession();
     const make = () => createLifecycle({ session, store, receiptPath, report: async () => {} });
     const apply = make();
@@ -444,7 +450,7 @@ test("own SDK echoes are ignored; delayed work retains the lifecycle configurati
     await apply(start);
     await apply(modelEvent("own", "sdk"));
     const saved = await store.read();
-    await store.save(enabled({ model: "next-start" }), saved.revision);
+    await store.save(enabledAll({ model: "next-start" }), saved.revision);
     session.current.modelId = "company-default";
     await make().initialize([start, modelEvent("resolved", "startup")]);
     assert.equal(session.current.modelId, "target", "saving must not change the in-flight lifecycle target");
@@ -457,18 +463,21 @@ test("own SDK echoes are ignored; delayed work retains the lifecycle configurati
     assert.equal(session.current.modelId, "company-default");
 });
 
-test("disabled defaults make no RPC calls; model and mode are independently optional", async () => {
+test("disabled defaults make no RPC calls; model and mode are independently optional; contextTier only preserved for same model", async () => {
     const session = fakeSession();
     assert.deepEqual(await applyConfig(session, defaults), { status: "disabled" });
     await applyConfig(session, enabled());
     assert.equal(session.calls.length, 0);
     await applyConfig(session, enabled({ mode: "plan" }));
     assert.deepEqual(session.calls, [{ mode: "plan" }]);
+    await applyConfig(session, enabled({ reasoningEffort: "high" }));
+    assert.equal(session.calls[1].modelId, "original");
+    assert.equal(session.calls[1].contextTier, "long_context", "same model preserves current contextTier");
     await applyConfig(session, enabled({ model: "target" }));
     assert.equal(session.current.modelId, "target");
-    assert.equal(session.calls[1].contextTier, "long_context");
-    assert.equal(session.calls[1].runCompactionPreflight, true);
-    assert.equal(session.calls[1].requireAvailable, true);
+    assert.equal(session.calls[2].contextTier, undefined, "switching to a different model must not forward old contextTier");
+    assert.equal(session.calls[2].runCompactionPreflight, true);
+    assert.equal(session.calls[2].requireAvailable, true);
 });
 
 test("effort/context without a model use the current exact provider; mode precedes model", async () => {
@@ -483,7 +492,7 @@ test("effort/context without a model use the current exact provider; mode preced
 
 test("startup/resume apply once across duplicate events and provider reload; manual changes remain", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target", mode: "plan" }), "missing");
+    await store.save(enabledAll({ model: "target", mode: "plan" }), "missing");
     const session = fakeSession();
     const reports = [];
     const make = () => createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
@@ -510,24 +519,266 @@ test("saving only changes future lifecycles, including disabled startup receipts
     const session = fakeSession();
     const apply = createLifecycle({ session, store, receiptPath, report: async () => {} });
     await apply({ type: "session.start", id: "start" });
-    await store.save(enabled({ model: "target" }), "missing");
+    await store.save(enabledAll({ model: "target" }), "missing");
     await apply({ type: "session.start", id: "start" });
     assert.equal(session.calls.length, 0);
     await apply({ type: "session.resume", id: "resume" });
     assert.equal(session.calls.length, 1);
 });
 
-test("invalid configuration is explicit and never silently replaced", async (t) => {
+test("v1 config backward compatibility, v2 defaults, deduplication, and validation boundaries", async (t) => {
     const { dir, store } = await fixture(t);
-    for (const config of [null, [], {}, enabled({ enabled: "yes" }), enabled({ mode: "yolo" }),
-        enabled({ contextTier: "huge" }), enabled({ model: " bad " }), enabled({ reasoningEffort: "\n" }),
-        { ...defaults, toString: "bad" }, { ...defaults, extra: true }]) {
-        assert.throws(() => validateConfig(config));
+    const v1 = { enabled: true, model: "gemini-4-neon", mode: "autopilot", reasoningEffort: "high", contextTier: "" };
+    await writeFile(join(dir, "config.json"), `${JSON.stringify(v1, null, 2)}\n`);
+    const loaded = await store.read();
+    assert.deepEqual(loaded.config, {
+        ...defaults,
+        ...v1,
+        overrideModels: [],
+    });
+
+    const normalized = validateConfig(enabled({
+        overrideModels: [" gpt-6.1-sol ", "claude-sonnet-4.6", "gpt-6.1-sol"],
+        unmatchedModelBehavior: "override",
+        receiptRetentionDays: 30,
+        enableLogging: true,
+        applyOnStart: false,
+        applyOnResume: true,
+        model: "auto",
+        autoTier: "efficiency",
+    }));
+    assert.deepEqual(normalized.overrideModels, ["gpt-6.1-sol", "claude-sonnet-4.6"]);
+
+    const tooMany = Array.from({ length: 101 }, (_, i) => `model-${i}`);
+    for (const config of [
+        null, [], {},
+        enabled({ enabled: "yes" }),
+        enabled({ applyOnStart: 1 }),
+        enabled({ applyOnResume: "no" }),
+        enabled({ enableLogging: "true" }),
+        enabled({ mode: "yolo" }),
+        enabled({ contextTier: "huge" }),
+        enabled({ model: " bad " }),
+        enabled({ reasoningEffort: "\n" }),
+        enabled({ autoTier: "has space" }),
+        enabled({ fusionTier: "ultra" }),
+        enabled({ autoTier: "efficiency", fusionTier: "high" }),
+        enabled({ model: "fusion", autoTier: "efficiency" }),
+        enabled({ unmatchedModelBehavior: "ignore" }),
+        enabled({ receiptRetentionDays: 0 }),
+        enabled({ receiptRetentionDays: 366 }),
+        enabled({ receiptRetentionDays: 1.5 }),
+        enabled({ overrideModels: "gpt-6.1-sol" }),
+        enabled({ overrideModels: ["  "] }),
+        enabled({ overrideModels: ["bad\nmodel"] }),
+        enabled({ overrideModels: tooMany }),
+        { ...defaults, toString: "bad" },
+        { ...defaults, extra: true },
+    ]) {
+        assert.throws(() => validateConfig(config), JSON.stringify(config));
     }
+
     await writeFile(join(dir, "config.json"), "{bad");
     await assert.rejects(store.read(), SyntaxError);
     await assert.rejects(store.save(defaults, "missing"), SyntaxError);
     assert.equal(await readFile(join(dir, "config.json"), "utf8"), "{bad");
+});
+
+test("applyOnStart and applyOnResume switches gate their entire lifecycles while apply_once bypasses them", async (t) => {
+    // applyOnStart: false skips session.start, deferred mode, and delayed model resolution
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ applyOnStart: false, applyOnResume: false, model: "target", mode: "autopilot" }), "missing");
+    const session = fakeSession();
+    delete session.current.modelId;
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-off" }]);
+    assert.equal(reports.at(-1).status, "skipped_start_disabled");
+    await apply(modelEvent("late-startup", "startup", { newModel: "company-default" }));
+    assert.equal(reports.at(-1).status, "skipped_start_disabled");
+    await apply.onUserPromptSubmitted();
+    assert.equal(session.calls.length, 0);
+    assert.equal(await session.rpc.mode.get(), "interactive");
+
+    // applyOnResume: false (default) skips session.resume and delayed model resolution
+    await apply({ type: "session.resume", id: "resume-off" });
+    assert.equal(reports.at(-1).status, "skipped_resume_disabled");
+    await apply(modelEvent("late-resume-model", "managed_settings", { newModel: "company-default" }));
+    assert.equal(reports.at(-1).status, "skipped_resume_disabled");
+    assert.equal(session.calls.length, 0);
+
+    // Manual applyConfig (used by apply_once) is unaffected by applyOnStart/applyOnResume
+    const manualRes = await applyConfig(session, (await store.read()).config);
+    assert.equal(manualRes.status, "applied");
+    assert.equal(session.current.modelId, "target");
+    assert.equal(await session.rpc.mode.get(), "autopilot");
+});
+
+test("explicit model protection respects overrideModels and unmatchedModelBehavior without blocking mode", async (t) => {
+    // 1. Explicit selectedModel at session.start with protect + empty overrideModels -> protected, blocks delayed startup, keeps deferred mode
+    const { store, receiptPath } = await fixture(t);
+    await store.save(enabled({ model: "gemini-4-neon", mode: "plan", reasoningEffort: "high", unmatchedModelBehavior: "protect", overrideModels: [] }), "missing");
+    const session = fakeSession();
+    session.current.modelId = "claude-sonnet-4.6";
+    const baseSet = session.rpc.mode.set;
+    session.rpc.mode.set = async (input) => {
+        const res = await baseSet(input);
+        return { ...res, modelChanged: true };
+    };
+    const reports = [];
+    const apply = createLifecycle({ session, store, receiptPath, report: async (r) => reports.push(r) });
+    await apply.initialize([{ type: "session.start", id: "start-explicit", data: { selectedModel: "claude-sonnet-4.6" } }]);
+    assert.equal(reports.at(-1).status, "skipped_protected_model");
+    assert.equal(reports.at(-1).modePending, true);
+    assert.equal(session.current.modelId, "claude-sonnet-4.6");
+    assert.equal(session.calls.length, 0);
+    await apply(modelEvent("late-default", "startup", { newModel: "gpt-6.1-sol" }));
+    assert.equal(reports.at(-1).status, "skipped_protected_model");
+    assert.equal(session.calls.length, 0);
+    await apply.onUserPromptSubmitted();
+    assert.equal(await session.rpc.mode.get(), "plan");
+    assert.equal(session.calls.filter((c) => c.modelId).length, 0, "protected model must not be overwritten after plan mode modelChanged");
+
+    // 2. Immediate mode on resume succeeds alongside modelStatus: skipped_protected_model
+    const { store: store2, receiptPath: receiptPath2 } = await fixture(t);
+    await store2.save(enabled({ applyOnResume: true, model: "gemini-4-neon", mode: "autopilot", overrideModels: ["gpt-6.1-sol"], unmatchedModelBehavior: "protect" }), "missing");
+    const session2 = fakeSession();
+    session2.current.modelId = "claude-opus-4";
+    const reports2 = [];
+    const apply2 = createLifecycle({ session: session2, store: store2, receiptPath: receiptPath2, report: async (r) => reports2.push(r) });
+    await apply2.initialize([{ type: "session.resume", id: "resume-explicit", data: { selectedModel: "claude-opus-4" } }]);
+    assert.equal(reports2.at(-1).status, "applied");
+    assert.equal(reports2.at(-1).modelStatus, "skipped_protected_model");
+    assert.equal(await session2.rpc.mode.get(), "autopilot");
+    assert.equal(session2.current.modelId, "claude-opus-4");
+
+    // 3. Matching overrideModels whitelist allows override; non-matching delayed event is protected when whitelist is non-empty
+    const { store: store3, receiptPath: receiptPath3 } = await fixture(t);
+    await store3.save(enabled({ model: "gemini-4-neon", overrideModels: ["gpt-6.1-sol"], unmatchedModelBehavior: "protect" }), "missing");
+    const session3 = fakeSession();
+    delete session3.current.modelId;
+    const reports3 = [];
+    const apply3 = createLifecycle({ session: session3, store: store3, receiptPath: receiptPath3, report: async (r) => reports3.push(r) });
+    await apply3.initialize([{ type: "session.start", id: "start-wl" }]);
+    assert.equal(session3.current.modelId, "gemini-4-neon");
+    session3.current.modelId = "claude-opus-4";
+    await apply3(modelEvent("late-other", "managed_settings", { newModel: "claude-opus-4" }));
+    assert.equal(reports3.at(-1).status, "skipped_protected_model");
+    assert.equal(session3.current.modelId, "claude-opus-4");
+    session3.current.modelId = "gpt-6.1-sol";
+    await apply3(modelEvent("late-wl", "startup", { newModel: "gpt-6.1-sol" }));
+    assert.equal(reports3.at(-1).status, "applied");
+    assert.equal(session3.current.modelId, "gemini-4-neon");
+
+    // 4. unmatchedModelBehavior: "override" overrides explicit model at start
+    const { store: store4, receiptPath: receiptPath4 } = await fixture(t);
+    await store4.save(enabled({ model: "gemini-4-neon", unmatchedModelBehavior: "override" }), "missing");
+    const session4 = fakeSession();
+    session4.current.modelId = "claude-opus-4";
+    const apply4 = createLifecycle({ session: session4, store: store4, receiptPath: receiptPath4, report: async () => {} });
+    await apply4.initialize([{ type: "session.start", id: "start-force", data: { selectedModel: "claude-opus-4" } }]);
+    assert.equal(session4.current.modelId, "gemini-4-neon");
+});
+
+test("auto and fusion tiers work via switchTo and standalone switchAutoTier/switchFusionTier with pendingAutoTier", async () => {
+    const catalog = {
+        list: [],
+        auto: {
+            defaultTier: "balance",
+            tiers: [
+                { id: "efficiency", displayName: "Efficiency", status: { enabled: true } },
+                { id: "balance", displayName: "Standard", fusionTier: "standard", status: { enabled: true } },
+                { id: "hydrafusion", displayName: "High", fusionTier: "high", status: { enabled: true } },
+                { id: "hydrafusion-max", displayName: "Max", fusionTier: "max", status: { enabled: false } },
+            ],
+        },
+    };
+
+    // 1. model: "fusion" + fusionTier: "high" where runtime reports modelId: "auto" and pendingAutoTier: "hydrafusion"
+    const session1 = fakeSession();
+    session1.rpc.model.list = async () => catalog;
+    session1.rpc.model.switchTo = async (input) => {
+        session1.calls.push(input);
+        Object.assign(session1.current, { modelId: "auto", pendingAutoTier: "hydrafusion" });
+        return { status: "applied", modelId: "auto" };
+    };
+    const res1 = await applyConfig(session1, enabled({ model: "fusion", fusionTier: "high" }));
+    assert.equal(res1.status, "applied");
+    assert.equal(session1.calls[0].modelId, "fusion");
+    assert.equal(session1.calls[0].fusionTier, "high");
+    assert.equal(session1.calls[0].contextTier, undefined);
+
+    // 2. model: "auto" + autoTier: "efficiency"
+    const session2 = fakeSession();
+    session2.rpc.model.list = async () => catalog;
+    session2.rpc.model.switchTo = async (input) => {
+        session2.calls.push(input);
+        Object.assign(session2.current, { modelId: "auto", activatingAutoTier: "efficiency" });
+        return { status: "applied", modelId: "auto" };
+    };
+    const res2 = await applyConfig(session2, enabled({ model: "auto", autoTier: "efficiency" }));
+    assert.equal(res2.status, "applied");
+    assert.equal(session2.calls[0].modelId, "auto");
+    assert.equal(session2.calls[0].autoTier, "efficiency");
+
+    // 3. Standalone fusionTier when model is empty calls switchFusionTier and accepts pending/unchanged
+    const session3 = fakeSession();
+    session3.rpc.model.list = async () => catalog;
+    const tierCalls = [];
+    session3.rpc.model.switchFusionTier = async (input) => {
+        tierCalls.push(input);
+        session3.current.pendingAutoTier = "hydrafusion";
+        return { status: "pending", pendingAutoTier: "hydrafusion", pendingFusionTier: "high" };
+    };
+    const res3 = await applyConfig(session3, enabled({ fusionTier: "high" }));
+    assert.equal(res3.status, "pending");
+    assert.deepEqual(tierCalls, [{ fusionTier: "high" }]);
+    const res3Repeat = await applyConfig(session3, enabled({ fusionTier: "high" }));
+    assert.equal(res3Repeat.status, "unchanged");
+    assert.equal(tierCalls.length, 1);
+
+    // 4. Standalone autoTier with regular model calls switchAutoTier
+    const session4 = fakeSession();
+    session4.rpc.model.list = async () => catalog;
+    const autoCalls = [];
+    session4.rpc.model.switchAutoTier = async (input) => {
+        autoCalls.push(input);
+        return { status: "unchanged", effectiveAutoTier: input.autoTier };
+    };
+    const res4 = await applyConfig(session4, enabled({ model: "target", autoTier: "efficiency" }));
+    assert.equal(res4.status, "applied");
+    assert.deepEqual(autoCalls, [{ autoTier: "efficiency" }]);
+});
+
+test("cleanupExpiredReceipts removes expired json and stale tmp while keeping active, recent, and lock files", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "startup-overrides-clean-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const setAge = async (name, ageMs) => {
+        const p = join(dir, name);
+        await writeFile(p, "{}");
+        const mtime = new Date(now - ageMs);
+        await utimes(p, mtime, mtime);
+        return p;
+    };
+    await setAge("expired.json", 15 * 86_400_000);
+    await setAge("current.json", 30 * 86_400_000);
+    await setAge("fresh.json", 2 * 86_400_000);
+    await setAge("stale.json.123.tmp", 2 * 3_600_000);
+    await setAge("recent.json.456.tmp", 10 * 60_000);
+    await setAge("other.json.lock", 60 * 86_400_000);
+
+    const summary = await cleanupExpiredReceipts(dir, { retentionDays: 14, excludeFile: "current.json", now });
+    assert.deepEqual(summary, { scanned: 4, removed: 2 });
+
+    await assert.rejects(readFile(join(dir, "expired.json")), { code: "ENOENT" });
+    await assert.rejects(readFile(join(dir, "stale.json.123.tmp")), { code: "ENOENT" });
+    await readFile(join(dir, "current.json"));
+    await readFile(join(dir, "fresh.json"));
+    await readFile(join(dir, "recent.json.456.tmp"));
+    await readFile(join(dir, "other.json.lock"));
+
+    assert.deepEqual(await cleanupExpiredReceipts(join(dir, "missing-dir"), { retentionDays: 14, now }), { scanned: 0, removed: 0 });
 });
 
 test("cross-process concurrent saves are atomic and reject stale revisions", async (t) => {
@@ -557,7 +808,7 @@ test("independent concurrent lifecycle claimants cannot both apply", async (t) =
 
 test("denied RPC is reported once, not retried on reload", async (t) => {
     const { store, receiptPath } = await fixture(t);
-    await store.save(enabled({ model: "target" }), "missing");
+    await store.save(enabledAll({ model: "target" }), "missing");
     const session = fakeSession();
     let calls = 0;
     session.rpc.model.switchTo = async () => { calls++; throw new Error("Permission denied"); };
@@ -612,10 +863,11 @@ test("loopback UI supports authenticated save/read and rejects cross-origin writ
     })).status, 400);
 });
 
-test("canvas script renders the actual SDK list shape and reports catalogue errors", async () => {
+test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preserves unknown saved values, and reports errors", async () => {
     const elements = new Map();
     const element = () => ({
-        children: [], handlers: {}, classList: { toggle() {} },
+        children: [], handlers: {}, value: "", checked: false, disabled: false, hidden: false,
+        classList: { toggle() {} },
         addEventListener(name, handler) { this.handlers[name] = handler; },
         replaceChildren() { this.children = []; },
         append(child) { this.children.push(child); },
@@ -624,28 +876,103 @@ test("canvas script renders the actual SDK list shape and reports catalogue erro
         if (!elements.has(id)) elements.set(id, element());
         return elements.get(id);
     };
-    let catalogue = { list: [{ id: "real-model", name: "Real model" }] };
+    let catalogue = {
+        list: [
+            { id: "gpt-6.2-sol", name: "GPT-6.2 Sol" },
+            {
+                id: "fallback-model",
+                name: "Fallback",
+                capabilities: { supports: { reasoning_effort: ["low", "high"] } },
+                billing: { token_prices: { default: { max_prompt_tokens: 200000 }, long_context: { max_prompt_tokens: 1000000 } } },
+            },
+        ],
+        auto: {
+            defaultTier: "balance",
+            tiers: [
+                { id: "efficiency", displayName: "Efficiency", status: { enabled: true } },
+                { id: "hydrafusion", displayName: "High", fusionTier: "high", status: { enabled: true } },
+                { id: "hydrafusion-max", displayName: "Max", fusionTier: "max", status: { enabled: false } },
+            ],
+        },
+        selectionPolicy: {
+            ready: true,
+            models: [
+                {
+                    modelId: "gpt-6.2-sol",
+                    reasoningEfforts: ["medium", "high"],
+                    defaultReasoningEffort: "medium",
+                    contextTiers: [
+                        { value: "default", name: "Standard 272K" },
+                        { value: "long_context", name: "Long 1M" },
+                    ],
+                },
+            ],
+        },
+    };
+    const savedConfig = {
+        ...defaults,
+        enabled: true,
+        model: "gpt-6.2-sol",
+        reasoningEffort: "custom-saved",
+        contextTier: "long_context",
+        overrideModels: ["gpt-6.1-sol"],
+    };
     const requests = [];
     runInNewContext(await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.js", import.meta.url), "utf8"), {
         location: { hash: "#token" },
         document: { getElementById: get, querySelectorAll: () => [], createElement: element },
         fetch: async (path, options) => {
             requests.push({ path, options });
-            return { ok: true, json: async () => path === "/models" ? catalogue :
-                { config: defaults, revision: "missing", current: {}, lastAttempt: {} } };
+            return {
+                ok: true,
+                json: async () => path === "/models"
+                    ? catalogue
+                    : { config: savedConfig, revision: "rev-1", current: {}, lastAttempt: {} },
+            };
         },
     });
     const settle = () => new Promise((resolve) => setImmediate(resolve));
     await settle();
-    get("load-models").handlers.click();
     await settle();
-    assert.equal(get("models").children[0].value, "real-model");
-    assert.match(get("message").textContent, /1/);
-    assert.equal(requests.at(-1).options.headers.Authorization, "Bearer token");
+
+    // Auto-loaded /models on panel open, includes auto, fusion, and list models
+    const modelValues = get("models").children.map((c) => c.value);
+    assert.deepEqual(modelValues, ["auto", "fusion", "gpt-6.2-sol", "fallback-model"]);
+    // selectionPolicy populates reasoningEffort & contextTier AND preserves saved non-catalog value
+    const effortValues = get("reasoningEffort").children.map((c) => c.value);
+    assert.deepEqual(effortValues, ["", "medium", "high", "custom-saved"]);
+    assert.equal(get("reasoningEffort").value, "custom-saved");
+    assert.equal(get("contextTier").children.find((c) => c.value === "long_context").textContent, "Long 1M");
+
+    // Switching to fallback model uses capabilities + billing fallback
+    get("model").value = "fallback-model";
+    get("reasoningEffort").value = "";
+    get("contextTier").value = "";
+    get("model").handlers.input();
+    assert.deepEqual(get("reasoningEffort").children.map((c) => c.value), ["", "low", "high"]);
+    assert.deepEqual(get("contextTier").children.map((c) => c.value), ["", "default", "long_context"]);
+
+    // Switching to fusion hides autoTier and marks unavailable tier
+    get("model").value = "fusion";
+    get("model").handlers.input();
+    assert.equal(get("tier-row").hidden, false);
+    assert.equal(get("autoTierWrap").hidden, true);
+    assert.equal(get("model-params-row").hidden, true);
+    const maxOpt = get("fusionTier").children.find((c) => c.value === "max");
+    assert.equal(maxOpt.disabled, true);
+    assert.match(maxOpt.textContent, /不可用/);
+
+    // Quick-add picker appends deduplicated overrideModels
+    get("overrideModelPicker").value = "gpt-6.2-sol";
+    get("overrideModelPicker").handlers.change();
+    assert.equal(get("overrideModels").value, "gpt-6.1-sol\ngpt-6.2-sol");
+
+    // Invalid catalogue reports error
     catalogue = {};
     get("load-models").handlers.click();
     await settle();
     assert.match(get("message").textContent, /无法识别/);
+    assert.equal(requests.at(-1).options.headers.Authorization, "Bearer token");
 });
 
 test("plugin.json and SKILL.md satisfy Agent Plugins 1.0.0 metadata and eager layout rules", async () => {
@@ -720,7 +1047,7 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
         import assert from "node:assert/strict";
         import { pathToFileURL } from "node:url";
 
-        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" } };
+        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" }, logs: [] };
         globalThis.__mockSdk = {
             createCanvas(def) { return def; },
             async joinSession(opts) {
@@ -730,14 +1057,15 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
                     sessionId: "bundle-smoke",
                     on() {},
                     async getEvents() { return [{ id: "start-b1", type: "session.start" }]; },
-                    async log() {},
+                    async log(msg, opts) { state.logs.push({ msg, opts }); },
                     rpc: {
                         mode: {
                             get: async () => state.mode,
                             set: async (input) => { state.mode = input.mode; return { status: "changed", modelChanged: false, modeApplied: true }; },
                         },
                         model: {
-                            list: async () => ({ list: [] }),
+                            list: async () => ({ list: [{ id: "m1" }], auto: { defaultTier: "balance", tiers: [] } }),
+                            getSelectionPolicy: async () => ({ ready: true, models: [{ modelId: "m1", reasoningEfforts: ["high"] }] }),
                             getCurrent: async () => ({ ...state.model }),
                             switchTo: async (input) => { Object.assign(state.model, input); return { status: "success", modelId: input.modelId }; },
                         },
@@ -774,15 +1102,19 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
         const jsRes = await fetch(new URL("ui.js", url));
         const unauth = await fetch(new URL("state", url));
         const auth = await fetch(new URL("state", url), { headers });
+        const modelsRes = await fetch(new URL("models", url), { headers });
         assert.equal(htmlRes.status, 200);
         assert.match(htmlRes.headers.get("content-security-policy") || "", /default-src 'self'/);
         assert.equal(unauth.status, 403);
         assert.equal(auth.status, 200);
+        assert.equal(modelsRes.status, 200);
         const result = {
             html: await htmlRes.text(),
             css: await cssRes.text(),
             js: await jsRes.text(),
             state: await auth.json(),
+            models: await modelsRes.json(),
+            logs: state.logs,
             hasHook: typeof state.hook === "function",
         };
         await state.canvas.onClose({ instanceId: "bundle-panel" });
@@ -796,4 +1128,89 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
     assert.equal(parsed.js, sourceUiJs);
     assert.equal(parsed.hasHook, true);
     assert.equal(parsed.state.config.enabled, false);
+    assert.equal(parsed.state.config.enableLogging, false);
+    assert.equal(parsed.logs.length, 0, "default enableLogging: false must emit zero session.log calls");
+    assert.equal(parsed.models.selectionPolicy.ready, true);
+    assert.deepEqual(parsed.models.selectionPolicy.models[0].reasoningEfforts, ["high"]);
+});
+
+test("enableLogging toggle controls session.log emission in the extension entrypoint", async (t) => {
+    const outDir = await mkdtemp(join(tmpdir(), "startup-overrides-log-dist-"));
+    const copilotHome = await mkdtemp(join(tmpdir(), "startup-overrides-log-home-"));
+    t.after(() => Promise.all([
+        rm(outDir, { recursive: true, force: true }),
+        rm(copilotHome, { recursive: true, force: true }),
+    ]));
+    const { bundlePath } = await buildSingleFile({ outDir });
+    const configPath = join(copilotHome, "extensions", "startup-overrides", "artifacts", "config.json");
+    const store = configStore(configPath);
+    await store.save(enabled({ model: "target", enableLogging: false }), "missing");
+
+    const runOnce = (sessionId, eventId) => new Promise((resolve, reject) => {
+        const runner = `
+            import { registerHooks } from "node:module";
+            import { pathToFileURL } from "node:url";
+            const logs = [];
+            let model = {};
+            globalThis.__mockSdk = {
+                createCanvas(def) { return def; },
+                async joinSession() {
+                    return {
+                        sessionId: ${JSON.stringify(sessionId)},
+                        on() {},
+                        async getEvents() { return [{ id: ${JSON.stringify(eventId)}, type: "session.start" }]; },
+                        async log(msg, opts) { logs.push({ msg, opts }); },
+                        rpc: {
+                            mode: { get: async () => "interactive", set: async () => ({ status: "changed", modelChanged: false, modeApplied: true }) },
+                            model: {
+                                list: async () => ({ list: [] }),
+                                getCurrent: async () => ({ ...model }),
+                                switchTo: async (input) => { model = { modelId: input.modelId }; return { status: "applied", modelId: input.modelId }; },
+                            },
+                            canvas: { open: async () => ({}) },
+                        },
+                    };
+                },
+            };
+            registerHooks({
+                resolve(specifier, ctx, next) {
+                    if (specifier === "@microsoft/copilot-sdk/extension") return { url: "mock://sdk", shortCircuit: true };
+                    return next(specifier, ctx);
+                },
+                load(url, ctx, next) {
+                    if (url === "mock://sdk") {
+                        return { format: "module", shortCircuit: true, source: "export const { joinSession, createCanvas } = globalThis.__mockSdk;" };
+                    }
+                    return next(url, ctx);
+                },
+            });
+            await import(pathToFileURL(${JSON.stringify(bundlePath)}).href);
+            process.stdout.write(JSON.stringify({ logs, model }));
+        `;
+        const child = spawn(process.execPath, ["--input-type=module", "-e", runner], {
+            env: { ...process.env, COPILOT_HOME: copilotHome },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => stdout += d);
+        child.stderr.on("data", (d) => stderr += d);
+        child.once("error", reject);
+        child.once("exit", (code) => resolve({ code, stdout, stderr }));
+    });
+
+    const offRun = await runOnce("sess-log-off", "start-log-off");
+    assert.equal(offRun.code, 0, offRun.stderr);
+    const offData = JSON.parse(offRun.stdout);
+    assert.equal(offData.model.modelId, "target");
+    assert.equal(offData.logs.length, 0);
+
+    const cur = await store.read();
+    await store.save({ ...cur.config, enableLogging: true }, cur.revision);
+    const onRun = await runOnce("sess-log-on", "start-log-on");
+    assert.equal(onRun.code, 0, onRun.stderr);
+    const onData = JSON.parse(onRun.stdout);
+    assert.equal(onData.model.modelId, "target");
+    assert.equal(onData.logs.length, 1);
+    assert.match(onData.logs[0].msg, /applied/);
 });

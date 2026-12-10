@@ -9,30 +9,82 @@
 </head>
 <body>
   <main>
-    <h1>启动参数覆盖</h1>
-    <p>仅在会话启动或恢复时尝试一次。之后手动切换不会被撤回。空白表示不覆盖。</p>
+    <header class="bar">
+      <h1>启动参数覆盖</h1>
+      <label class="toggle"><input id="enabled" type="checkbox"> 启用</label>
+    </header>
     <form id="settings">
-      <label class="toggle"><input id="enabled" type="checkbox"> 启用用户级覆盖</label>
-      <label>模型 ID<input id="model" list="models" maxlength="160" placeholder="不覆盖"><datalist id="models"></datalist></label>
-      <button id="load-models" type="button">读取可用模型</button>
-      <label>模式<select id="mode">
-        <option value="">不覆盖</option><option value="interactive">Interactive</option>
-        <option value="plan">Plan</option><option value="autopilot">Autopilot</option>
-      </select></label>
-      <p class="hint">Autopilot 使用正常模式 RPC；不会自动批准工具、权限或原生确认。</p>
-      <label>Reasoning effort<input id="reasoningEffort" list="efforts" maxlength="160" placeholder="不覆盖；具体取值由模型校验">
-        <datalist id="efforts"><option>none</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></datalist>
-      </label>
-      <label>Context tier<select id="contextTier">
-        <option value="">不覆盖</option><option value="default">Default</option><option value="long_context">Long context</option>
-      </select></label>
-      <div class="buttons"><button type="submit" id="save">保存，下次启动/恢复生效</button><button type="button" id="refresh">重新读取</button></div>
-      <button type="button" id="apply">手动应用已保存配置一次（仅当前会话）</button>
+      <div class="row toggles">
+        <label class="toggle"><input id="applyOnStart" type="checkbox"> 新会话启动应用</label>
+        <label class="toggle"><input id="applyOnResume" type="checkbox"> 恢复会话应用</label>
+        <label class="toggle"><input id="enableLogging" type="checkbox"> 写入会话日志</label>
+      </div>
+
+      <div class="row model-row">
+        <label class="grow">模型
+          <input id="model" list="models" maxlength="160" placeholder="不覆盖">
+          <datalist id="models"></datalist>
+        </label>
+        <button id="load-models" type="button">刷新模型</button>
+      </div>
+
+      <div id="tier-row" class="grid two" hidden>
+        <label id="autoTierWrap">Auto 档位
+          <select id="autoTier"><option value="">不覆盖</option></select>
+        </label>
+        <label id="fusionTierWrap">Fusion 档位
+          <select id="fusionTier"><option value="">不覆盖</option></select>
+        </label>
+      </div>
+
+      <div id="model-params-row" class="grid two">
+        <label>推理强度
+          <select id="reasoningEffort"><option value="">不覆盖</option></select>
+        </label>
+        <label>上下文
+          <select id="contextTier"><option value="">不覆盖</option></select>
+        </label>
+      </div>
+
+      <div class="grid two">
+        <label>模式
+          <select id="mode">
+            <option value="">不覆盖</option>
+            <option value="interactive">Interactive</option>
+            <option value="plan">Plan</option>
+            <option value="autopilot">Autopilot</option>
+          </select>
+        </label>
+        <label>未匹配模型
+          <select id="unmatchedModelBehavior">
+            <option value="protect">保护</option>
+            <option value="override">覆盖</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid two">
+        <label>允许覆盖的源模型
+          <textarea id="overrideModels" rows="2" placeholder="逗号或换行分隔"></textarea>
+        </label>
+        <div class="stack">
+          <label>快捷加入源模型
+            <input id="overrideModelPicker" list="models" maxlength="160" placeholder="选择后追加">
+          </label>
+          <label>记录保留天数
+            <input id="receiptRetentionDays" type="number" min="1" max="365" step="1">
+          </label>
+        </div>
+      </div>
+
+      <div class="buttons">
+        <button type="submit" id="save">保存</button>
+        <button type="button" id="refresh">刷新</button>
+        <button type="button" id="apply">立即应用一次</button>
+      </div>
     </form>
     <p id="message" role="status" aria-live="polite"></p>
-    <h2>当前会话与应用结果</h2>
-    <pre id="status">正在读取…</pre>
-    <p class="hint">保存不会立即改变当前会话。已启动的其他会话也要等到各自下次恢复。需要压缩确认或宿主处理时，请在 App 原生界面完成；插件不会代为确认。</p>
+    <pre id="status">…</pre>
   </main>
 </body>
 </html>

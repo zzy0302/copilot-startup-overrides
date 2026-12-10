@@ -1,27 +1,71 @@
 import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { configStore } from "./store.mjs";
+import { cleanupExpiredReceipts, configStore, defaults } from "./store.mjs";
 import { applyConfig, createLifecycle, startupEvent } from "./lifecycle.mjs";
 import { startServer } from "./server.mjs";
 
 const artifacts = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"),
     "extensions", "startup-overrides", "artifacts");
+const receiptsDir = join(artifacts, "receipts");
 const store = configStore(join(artifacts, "config.json"));
 const servers = new Map();
 let session;
 let lastAttempt = { status: "initializing" };
+let loggingEnabled = false;
+
+async function logIfEnabled(message, level = "info") {
+    let enabled = loggingEnabled;
+    try {
+        enabled = (await store.read()).config.enableLogging;
+        loggingEnabled = enabled;
+    } catch {
+        // Keep last known flag if config is temporarily unreadable.
+    }
+    if (!enabled) return;
+    try {
+        await session?.log(message, { level });
+    } catch {
+        // Never block caller on logging failures.
+    }
+}
+
+function triggerCleanup(retentionDays) {
+    void cleanupExpiredReceipts(receiptsDir, {
+        retentionDays,
+        excludeFile: session ? `${session.sessionId}.json` : undefined,
+    }).catch(() => {});
+}
+
 const api = {
     async state() {
         const [settings, model, mode] = await Promise.all([
             store.read(), session.rpc.model.getCurrent(), session.rpc.mode.get(),
         ]);
+        loggingEnabled = settings.config.enableLogging;
         return { ...settings, current: { model, mode }, lastAttempt };
     },
-    save: (config, revision) => store.save(config, revision),
-    models: () => session.rpc.model.list(),
+    async save(config, revision) {
+        const saved = await store.save(config, revision);
+        loggingEnabled = saved.config.enableLogging;
+        triggerCleanup(saved.config.receiptRetentionDays);
+        return saved;
+    },
+    async models() {
+        const catalog = await session.rpc.model.list();
+        let selectionPolicy;
+        try {
+            if (typeof session.rpc.model.getSelectionPolicy === "function") {
+                selectionPolicy = await session.rpc.model.getSelectionPolicy();
+            }
+        } catch {
+            // Best-effort: older hosts may not expose getSelectionPolicy.
+        }
+        return { ...(catalog || {}), ...(selectionPolicy ? { selectionPolicy } : {}) };
+    },
     async apply() {
         const { config } = await store.read();
+        loggingEnabled = config.enableLogging;
         lastAttempt = { source: "manual", ...await applyConfig(session, config) };
         return api.state();
     },
@@ -88,11 +132,7 @@ session = await joinSession({
                     if (apply) await apply.onUserPromptSubmitted();
                 } catch (error) {
                     lastAttempt = { status: "error", source: "onUserPromptSubmitted", error: error.message };
-                    try {
-                        await session?.log(`Startup overrides: ${error.message}`, { level: "error" });
-                    } catch {
-                        // Never block user prompt submission.
-                    }
+                    await logIfEnabled(`Startup overrides: ${error.message}`, "error");
                 }
                 return undefined;
             },
@@ -100,14 +140,20 @@ session = await joinSession({
     },
 });
 
+try {
+    const initialSettings = await store.read();
+    loggingEnabled = initialSettings.config.enableLogging;
+    triggerCleanup(initialSettings.config.receiptRetentionDays);
+} catch {
+    triggerCleanup(defaults.receiptRetentionDays);
+}
+
 apply = createLifecycle({
-    session, store, receiptPath: join(artifacts, "receipts", `${session.sessionId}.json`),
+    session, store, receiptPath: join(receiptsDir, `${session.sessionId}.json`),
     report: async (result) => {
         lastAttempt = result;
         if (result.status !== "disabled") {
-            await session.log(`Startup overrides: ${JSON.stringify(result)}`, {
-                level: result.status === "error" ? "error" : "info",
-            });
+            await logIfEnabled(`Startup overrides: ${JSON.stringify(result)}`, result.status === "error" ? "error" : "info");
         }
     },
 });
@@ -134,5 +180,5 @@ try {
     initialized = true;
     resolveInit();
     lastAttempt = { status: "error", error: error.message };
-    await session.log(`Startup overrides: ${error.message}`, { level: "error" });
+    await logIfEnabled(`Startup overrides: ${error.message}`, "error");
 }

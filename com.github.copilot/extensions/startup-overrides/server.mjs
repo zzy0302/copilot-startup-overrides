@@ -47,7 +47,7 @@ export async function startServer(api, inlineAssets) {
                 let body = "";
                 for await (const chunk of req) {
                     body += chunk;
-                    if (Buffer.byteLength(body) > 8192) return json(413, { error: "Request too large." });
+                    if (Buffer.byteLength(body) > 32768) return json(413, { error: "Request too large." });
                 }
                 const { config, revision } = JSON.parse(body);
                 return json(200, await api.save(config, revision));
