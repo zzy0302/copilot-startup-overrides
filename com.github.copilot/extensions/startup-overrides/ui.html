@@ -22,44 +22,66 @@
 
       <div class="row model-row">
         <label class="grow">模型
-          <input id="model" list="models" maxlength="160" placeholder="不覆盖">
-          <datalist id="models"></datalist>
+          <div class="select-wrap">
+            <select id="model">
+              <option value="">不覆盖</option>
+              <option value="auto">Auto</option>
+              <option value="fusion">Copilot Fusion</option>
+              <option value="__custom__">自定义模型…</option>
+            </select>
+          </div>
         </label>
         <button id="load-models" type="button">刷新模型</button>
       </div>
 
+      <label id="customModelWrap" hidden>自定义模型 ID
+        <input id="customModel" type="text" maxlength="160" placeholder="输入模型 ID">
+      </label>
+
       <div id="tier-row" class="grid two" hidden>
         <label id="autoTierWrap">Auto 档位
-          <select id="autoTier"><option value="">不覆盖</option></select>
+          <div class="select-wrap">
+            <select id="autoTier"><option value="">不覆盖</option></select>
+          </div>
         </label>
         <label id="fusionTierWrap">Fusion 档位
-          <select id="fusionTier"><option value="">不覆盖</option></select>
+          <div class="select-wrap">
+            <select id="fusionTier"><option value="">不覆盖</option></select>
+          </div>
         </label>
       </div>
 
       <div id="model-params-row" class="grid two">
         <label>推理强度
-          <select id="reasoningEffort"><option value="">不覆盖</option></select>
+          <div class="select-wrap">
+            <select id="reasoningEffort"><option value="">不覆盖</option></select>
+          </div>
         </label>
         <label>上下文
-          <select id="contextTier"><option value="">不覆盖</option></select>
+          <div class="select-wrap">
+            <select id="contextTier"><option value="">不覆盖</option></select>
+          </div>
         </label>
       </div>
 
       <div class="grid two">
         <label>模式
-          <select id="mode">
-            <option value="">不覆盖</option>
-            <option value="interactive">Interactive</option>
-            <option value="plan">Plan</option>
-            <option value="autopilot">Autopilot</option>
-          </select>
+          <div class="select-wrap">
+            <select id="mode">
+              <option value="">不覆盖</option>
+              <option value="interactive">Interactive</option>
+              <option value="plan">Plan</option>
+              <option value="autopilot">Autopilot</option>
+            </select>
+          </div>
         </label>
         <label>未匹配模型
-          <select id="unmatchedModelBehavior">
-            <option value="protect">保护</option>
-            <option value="override">覆盖</option>
-          </select>
+          <div class="select-wrap">
+            <select id="unmatchedModelBehavior">
+              <option value="protect">保护</option>
+              <option value="override">覆盖</option>
+            </select>
+          </div>
         </label>
       </div>
 
@@ -69,7 +91,11 @@
         </label>
         <div class="stack">
           <label>快捷加入源模型
-            <input id="overrideModelPicker" list="models" maxlength="160" placeholder="选择后追加">
+            <div class="select-wrap">
+              <select id="overrideModelPicker">
+                <option value="">选择模型追加</option>
+              </select>
+            </div>
           </label>
           <label>记录保留天数
             <input id="receiptRetentionDays" type="number" min="1" max="365" step="1">

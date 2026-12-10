@@ -163,6 +163,40 @@ export function configStore(path) {
     };
 }
 
+export function modelsCacheStore(path) {
+    return {
+        async read() {
+            try {
+                const text = await readFile(path, "utf8");
+                const value = JSON.parse(text);
+                if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.list)) {
+                    return null;
+                }
+                return {
+                    cachedAt: typeof value.cachedAt === "string" ? value.cachedAt : "",
+                    list: value.list,
+                    ...(value.auto !== undefined ? { auto: value.auto } : {}),
+                    ...(value.selectionPolicy !== undefined ? { selectionPolicy: value.selectionPolicy } : {}),
+                };
+            } catch {
+                return null;
+            }
+        },
+        async write(payload) {
+            const entry = {
+                cachedAt: new Date().toISOString(),
+                list: payload.list,
+                ...(payload.auto !== undefined ? { auto: payload.auto } : {}),
+                ...(payload.selectionPolicy !== undefined ? { selectionPolicy: payload.selectionPolicy } : {}),
+            };
+            await withLock(path, async () => {
+                await writeJson(path, entry);
+            });
+            return entry;
+        },
+    };
+}
+
 export async function claimLifecycle(path, eventId, source, details = {}) {
     return withLock(path, async () => {
         const { value } = await readJson(path, { attempts: {} });

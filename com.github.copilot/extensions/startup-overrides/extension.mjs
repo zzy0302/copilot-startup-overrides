@@ -1,7 +1,7 @@
 import { joinSession, createCanvas } from "@microsoft/copilot-sdk/extension";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { cleanupExpiredReceipts, configStore, defaults } from "./store.mjs";
+import { cleanupExpiredReceipts, configStore, defaults, modelsCacheStore } from "./store.mjs";
 import { applyConfig, createLifecycle, startupEvent } from "./lifecycle.mjs";
 import { startServer } from "./server.mjs";
 
@@ -9,6 +9,7 @@ const artifacts = join(process.env.COPILOT_HOME || join(homedir(), ".copilot"),
     "extensions", "startup-overrides", "artifacts");
 const receiptsDir = join(artifacts, "receipts");
 const store = configStore(join(artifacts, "config.json"));
+const modelsCache = modelsCacheStore(join(artifacts, "models-cache.json"));
 const servers = new Map();
 let session;
 let lastAttempt = { status: "initializing" };
@@ -51,8 +52,21 @@ const api = {
         triggerCleanup(saved.config.receiptRetentionDays);
         return saved;
     },
-    async models() {
-        const catalog = await session.rpc.model.list();
+    async models({ refresh = false } = {}) {
+        if (!refresh) {
+            const cached = await modelsCache.read();
+            if (cached) return { ...cached, fromCache: true };
+        }
+        let catalog;
+        if (refresh) {
+            try {
+                catalog = await session.rpc.model.list({ skipCache: true });
+            } catch {
+                catalog = await session.rpc.model.list();
+            }
+        } else {
+            catalog = await session.rpc.model.list();
+        }
         let selectionPolicy;
         try {
             if (typeof session.rpc.model.getSelectionPolicy === "function") {
@@ -61,7 +75,15 @@ const api = {
         } catch {
             // Best-effort: older hosts may not expose getSelectionPolicy.
         }
-        return { ...(catalog || {}), ...(selectionPolicy ? { selectionPolicy } : {}) };
+        const payload = {
+            ...(catalog || {}),
+            ...(selectionPolicy ? { selectionPolicy } : {}),
+        };
+        if (Array.isArray(payload.list)) {
+            const written = await modelsCache.write(payload);
+            return { ...payload, cachedAt: written.cachedAt, fromCache: false };
+        }
+        return { ...payload, fromCache: false };
     },
     async apply() {
         const { config } = await store.read();
@@ -86,7 +108,16 @@ const canvas = createCanvas({
             },
             handler: ({ input }) => api.save(input.config, input.revision),
         },
-        { name: "models", description: "读取当前会话有权使用的模型目录。", handler: () => api.models() },
+        {
+            name: "models",
+            description: "读取当前会话模型目录（默认优先读本地缓存，传 refresh: true 强制刷新）。",
+            inputSchema: {
+                type: "object",
+                additionalProperties: false,
+                properties: { refresh: { type: "boolean" } },
+            },
+            handler: ({ input } = {}) => api.models({ refresh: Boolean(input?.refresh) }),
+        },
         {
             name: "apply_once", description: "用户明确要求试用已保存配置时，仅在当前会话手动应用一次；不会开启循环。",
             handler: () => api.apply(),

@@ -18,7 +18,7 @@ open_canvas({ "canvasId": "startup-overrides", "instanceId": "startup-overrides-
 After opening the canvas, call `invoke_canvas_action` with `instanceId: "startup-overrides-settings"`:
 
 - `status`: read persisted `config`, current `revision`, live `current` model/mode, and `lastAttempt`.
-- `models`: list models available to the current session together with `auto.tiers` and best-effort `selectionPolicy` (`reasoningEfforts`, `contextTiers`).
+- `models`: list models available to the current session together with `auto.tiers` and best-effort `selectionPolicy` (`reasoningEfforts`, `contextTiers`). Reads local cache (`artifacts/models-cache.json`) by default; pass `{ refresh: true }` to force-refresh from the runtime.
 - `save`: pass `{ config, revision }` using the latest `revision` from `status`. Supported `config` fields:
   - `enabled` (boolean), `applyOnStart` (boolean, default `true`), `applyOnResume` (boolean, default `false`)
   - `model` (`""`, `"auto"`, `"fusion"`, or concrete model ID), `autoTier` (`""` or tier ID), `fusionTier` (`""` | `"standard"` | `"high"` | `"max"`; mutually exclusive with `autoTier`, and `autoTier` cannot be set when `model === "fusion"`)

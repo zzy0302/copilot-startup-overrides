@@ -40,7 +40,12 @@ export async function startServer(api, inlineAssets) {
                 return json(403, { error: "Invalid canvas token." });
             }
             if (req.method === "GET" && url.pathname === "/state") return json(200, await api.state());
-            if (req.method === "GET" && url.pathname === "/models") return json(200, await api.models());
+            if (req.method === "GET" && url.pathname === "/models") {
+                return json(200, await api.models({ refresh: url.searchParams.get("refresh") === "1" }));
+            }
+            if (req.method === "POST" && url.pathname === "/models/refresh") {
+                return json(200, await api.models({ refresh: true }));
+            }
             if (req.method === "POST" && url.pathname === "/apply") return json(200, await api.apply());
             if (req.method === "POST" && url.pathname === "/config") {
                 if (req.headers["content-type"] !== "application/json") return json(415, { error: "Expected application/json." });

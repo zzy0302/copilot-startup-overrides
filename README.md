@@ -53,7 +53,7 @@ copilot plugin install zzy0302/copilot-startup-overrides
 
 ### 3. 单文件 Release 离线安装
 
-从 [Releases (`v1.1.0`)](https://github.com/zzy0302/copilot-startup-overrides/releases/tag/v1.1.0) 下载 `extension.mjs`（可对照 `SHA256SUMS.txt` 校验），放入 `$COPILOT_HOME/extensions/startup-overrides/extension.mjs`（默认 `~/.copilot/extensions/startup-overrides/extension.mjs`），在 Copilot App 中调用 `extensions_reload` 即可。
+从 [Releases (`v1.1.1`)](https://github.com/zzy0302/copilot-startup-overrides/releases/tag/v1.1.1) 下载 `extension.mjs`（可对照 `SHA256SUMS.txt` 校验），放入 `$COPILOT_HOME/extensions/startup-overrides/extension.mjs`（默认 `~/.copilot/extensions/startup-overrides/extension.mjs`），在 Copilot App 中调用 `extensions_reload` 即可。
 
 本地仓库脚本安装可执行 `.\install.ps1`；从源码构建单文件产物可执行 `node scripts\build-single-file.mjs`（输出至 `dist/`）。
 
@@ -61,7 +61,7 @@ copilot plugin install zzy0302/copilot-startup-overrides
 
 - 请 Copilot「打开启动参数覆盖」，对应 `canvasId: startup-overrides`、`extensionId: user:startup-overrides`。
 - 支持扩展 slash command 的宿主中使用 `/startup-overrides`；canvas 是已验证的入口。
-- 面板自动拉取当前会话模型目录与 `selectionPolicy`，根据所选模型动态切换 `autoTier`/`fusionTier` 或 `reasoningEffort`/`contextTier` 可选项，保存仅作用于后续会话；「立即应用一次」作用于当前会话且不受启动/恢复开关限制。
+- 面板自动读取本地模型目录缓存（`artifacts/models-cache.json`，首次无缓存自动拉取并落盘），点击「刷新模型」强制向运行时拉取并覆盖缓存；选中模型后动态切换 `autoTier`/`fusionTier` 或 `reasoningEffort`/`contextTier` 可选项，保存仅作用于后续会话；「立即应用一次」作用于当前会话且不受启动/恢复开关限制。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|

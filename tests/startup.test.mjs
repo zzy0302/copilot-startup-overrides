@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { runInNewContext } from "node:vm";
-import { cleanupExpiredReceipts, configStore, defaults, validateConfig, claimLifecycle } from "../com.github.copilot/extensions/startup-overrides/store.mjs";
+import { cleanupExpiredReceipts, configStore, defaults, modelsCacheStore, validateConfig, claimLifecycle } from "../com.github.copilot/extensions/startup-overrides/store.mjs";
 import { applyConfig, createLifecycle } from "../com.github.copilot/extensions/startup-overrides/lifecycle.mjs";
 import { startServer } from "../com.github.copilot/extensions/startup-overrides/server.mjs";
 import { buildSingleFile } from "../scripts/build-single-file.mjs";
@@ -833,11 +833,13 @@ test("compaction, host handoff and unexpected state are not reported as success"
     assert.equal((await applyConfig(session, enabled({ model: "target" }))).status, "queued");
 });
 
-test("loopback UI supports authenticated save/read and rejects cross-origin writes", async (t) => {
+test("loopback UI supports authenticated save/read, GET /models?refresh=1, POST /models/refresh, and rejects cross-origin writes", async (t) => {
     const { store } = await fixture(t);
+    const modelCalls = [];
     const entry = await startServer({
         state: () => store.read(), save: (c, r) => store.save(c, r),
-        models: async () => ({ list: [] }), apply: async () => ({ status: "disabled" }),
+        models: async (opts = {}) => { modelCalls.push(opts); return { list: [], fromCache: !opts.refresh }; },
+        apply: async () => ({ status: "disabled" }),
     });
     t.after(() => new Promise((resolve) => entry.server.close(resolve)));
     const url = new URL(entry.url);
@@ -847,6 +849,10 @@ test("loopback UI supports authenticated save/read and rejects cross-origin writ
     assert.equal((await fetch(new URL("state", url), { headers: { ...headers, Origin: "https://evil.example" } })).status, 403);
     assert.equal((await fetch(url)).status, 200);
     assert.equal((await fetch(new URL("ui.js", url))).status, 200);
+    assert.deepEqual(await (await fetch(new URL("models", url), { headers })).json(), { list: [], fromCache: true });
+    assert.deepEqual(await (await fetch(new URL("models?refresh=1", url), { headers })).json(), { list: [], fromCache: false });
+    assert.deepEqual(await (await fetch(new URL("models/refresh", url), { method: "POST", headers })).json(), { list: [], fromCache: false });
+    assert.deepEqual(modelCalls, [{ refresh: false }, { refresh: true }, { refresh: true }]);
     assert.deepEqual(await (await fetch(new URL("apply", url), {
         method: "POST", headers,
     })).json(), { status: "disabled" });
@@ -863,11 +869,27 @@ test("loopback UI supports authenticated save/read and rejects cross-origin writ
     })).status, 400);
 });
 
-test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preserves unknown saved values, and reports errors", async () => {
+test("modelsCacheStore persists atomically and ignores missing or corrupt files", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "startup-overrides-mcache-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const cachePath = join(dir, "models-cache.json");
+    const cache = modelsCacheStore(cachePath);
+    assert.equal(await cache.read(), null);
+    const written = await cache.write({ list: [{ id: "m1" }], auto: { defaultTier: "balance", tiers: [] }, selectionPolicy: { ready: true, models: [] } });
+    assert.ok(written.cachedAt);
+    const readBack = await cache.read();
+    assert.deepEqual(readBack.list, [{ id: "m1" }]);
+    assert.equal(readBack.selectionPolicy.ready, true);
+    await writeFile(cachePath, "{corrupt");
+    assert.equal(await cache.read(), null);
+});
+
+test("canvas script uses unified selects, supports custom model input, refreshes via POST /models/refresh, and reports errors", async () => {
     const elements = new Map();
     const element = () => ({
         children: [], handlers: {}, value: "", checked: false, disabled: false, hidden: false,
         classList: { toggle() {} },
+        focus() {},
         addEventListener(name, handler) { this.handlers[name] = handler; },
         replaceChildren() { this.children = []; },
         append(child) { this.children.push(child); },
@@ -909,7 +931,7 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
             ],
         },
     };
-    const savedConfig = {
+    let savedConfig = {
         ...defaults,
         enabled: true,
         model: "gpt-6.2-sol",
@@ -923,9 +945,14 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
         document: { getElementById: get, querySelectorAll: () => [], createElement: element },
         fetch: async (path, options) => {
             requests.push({ path, options });
+            if (path === "/config") {
+                const body = JSON.parse(options.body);
+                savedConfig = body.config;
+                return { ok: true, json: async () => ({ config: savedConfig, revision: "rev-2" }) };
+            }
             return {
                 ok: true,
-                json: async () => path === "/models"
+                json: async () => path === "/models" || path === "/models/refresh"
                     ? catalogue
                     : { config: savedConfig, revision: "rev-1", current: {}, lastAttempt: {} },
             };
@@ -935,9 +962,15 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
     await settle();
     await settle();
 
-    // Auto-loaded /models on panel open, includes auto, fusion, and list models
-    const modelValues = get("models").children.map((c) => c.value);
-    assert.deepEqual(modelValues, ["auto", "fusion", "gpt-6.2-sol", "fallback-model"]);
+    // Auto-loaded GET /models populates #model and #overrideModelPicker selects
+    assert.equal(requests.some((r) => r.path === "/models" && !r.options.method), true);
+    const modelValues = get("model").children.map((c) => c.value);
+    assert.deepEqual(modelValues, ["", "auto", "fusion", "gpt-6.2-sol", "fallback-model", "__custom__"]);
+    assert.equal(get("model").value, "gpt-6.2-sol");
+    assert.equal(get("customModelWrap").hidden, true);
+    const pickerValues = get("overrideModelPicker").children.map((c) => c.value);
+    assert.deepEqual(pickerValues, ["", "gpt-6.2-sol", "fallback-model"]);
+
     // selectionPolicy populates reasoningEffort & contextTier AND preserves saved non-catalog value
     const effortValues = get("reasoningEffort").children.map((c) => c.value);
     assert.deepEqual(effortValues, ["", "medium", "high", "custom-saved"]);
@@ -948,13 +981,13 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
     get("model").value = "fallback-model";
     get("reasoningEffort").value = "";
     get("contextTier").value = "";
-    get("model").handlers.input();
+    get("model").handlers.change();
     assert.deepEqual(get("reasoningEffort").children.map((c) => c.value), ["", "low", "high"]);
     assert.deepEqual(get("contextTier").children.map((c) => c.value), ["", "default", "long_context"]);
 
     // Switching to fusion hides autoTier and marks unavailable tier
     get("model").value = "fusion";
-    get("model").handlers.input();
+    get("model").handlers.change();
     assert.equal(get("tier-row").hidden, false);
     assert.equal(get("autoTierWrap").hidden, true);
     assert.equal(get("model-params-row").hidden, true);
@@ -962,10 +995,31 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
     assert.equal(maxOpt.disabled, true);
     assert.match(maxOpt.textContent, /不可用/);
 
-    // Quick-add picker appends deduplicated overrideModels
+    // Selecting __custom__ reveals customModel input and saves its value (and retains non-catalog model in select)
+    get("model").value = "__custom__";
+    get("model").handlers.change();
+    assert.equal(get("customModelWrap").hidden, false);
+    get("customModel").value = "acme/private-model";
+    get("customModel").handlers.input();
+    get("settings").handlers.submit({ preventDefault() {} });
+    await settle();
+    assert.equal(savedConfig.model, "acme/private-model");
+    assert.equal(get("model").value, "acme/private-model");
+    assert.equal(get("customModelWrap").hidden, true);
+    assert.ok(get("model").children.some((c) => c.value === "acme/private-model"));
+
+    // Quick-add picker select appends deduplicated overrideModels and resets back to ""
     get("overrideModelPicker").value = "gpt-6.2-sol";
     get("overrideModelPicker").handlers.change();
     assert.equal(get("overrideModels").value, "gpt-6.1-sol\ngpt-6.2-sol");
+    assert.equal(get("overrideModelPicker").value, "");
+
+    // Clicking refresh calls POST /models/refresh and preserves current selected model
+    get("load-models").handlers.click();
+    await settle();
+    assert.equal(requests.at(-1).path, "/models/refresh");
+    assert.equal(requests.at(-1).options.method, "POST");
+    assert.equal(get("model").value, "acme/private-model");
 
     // Invalid catalogue reports error
     catalogue = {};
@@ -973,6 +1027,14 @@ test("canvas script auto-loads models, adapts dynamic capabilities/tiers, preser
     await settle();
     assert.match(get("message").textContent, /无法识别/);
     assert.equal(requests.at(-1).options.headers.Authorization, "Bearer token");
+
+    // Verify ui.html has no datalist and wraps every select in .select-wrap
+    const uiHtml = await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.html", import.meta.url), "utf8");
+    assert.doesNotMatch(uiHtml, /<datalist/i);
+    const selectCount = (uiHtml.match(/<select\b/g) || []).length;
+    const wrapCount = (uiHtml.match(/class="select-wrap"/g) || []).length;
+    assert.equal(selectCount, wrapCount);
+    assert.equal(selectCount, 8);
 });
 
 test("plugin.json and SKILL.md satisfy Agent Plugins 1.0.0 metadata and eager layout rules", async () => {
@@ -1047,7 +1109,7 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
         import assert from "node:assert/strict";
         import { pathToFileURL } from "node:url";
 
-        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" }, logs: [] };
+        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" }, logs: [], listCalls: [] };
         globalThis.__mockSdk = {
             createCanvas(def) { return def; },
             async joinSession(opts) {
@@ -1064,7 +1126,13 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
                             set: async (input) => { state.mode = input.mode; return { status: "changed", modelChanged: false, modeApplied: true }; },
                         },
                         model: {
-                            list: async () => ({ list: [{ id: "m1" }], auto: { defaultTier: "balance", tiers: [] } }),
+                            list: async (params) => {
+                                state.listCalls.push(params ?? null);
+                                return {
+                                    list: [{ id: params?.skipCache ? "m2" : "m1" }],
+                                    auto: { defaultTier: "balance", tiers: [] },
+                                };
+                            },
                             getSelectionPolicy: async () => ({ ready: true, models: [{ modelId: "m1", reasoningEfforts: ["high"] }] }),
                             getCurrent: async () => ({ ...state.model }),
                             switchTo: async (input) => { Object.assign(state.model, input); return { status: "success", modelId: input.modelId }; },
@@ -1102,18 +1170,24 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
         const jsRes = await fetch(new URL("ui.js", url));
         const unauth = await fetch(new URL("state", url));
         const auth = await fetch(new URL("state", url), { headers });
-        const modelsRes = await fetch(new URL("models", url), { headers });
+        const modelsFirst = await (await fetch(new URL("models", url), { headers })).json();
+        const modelsCached = await (await fetch(new URL("models", url), { headers })).json();
+        const modelsRefreshed = await (await fetch(new URL("models/refresh", url), { method: "POST", headers })).json();
+        const modelsAfterRefresh = await (await fetch(new URL("models", url), { headers })).json();
         assert.equal(htmlRes.status, 200);
         assert.match(htmlRes.headers.get("content-security-policy") || "", /default-src 'self'/);
         assert.equal(unauth.status, 403);
         assert.equal(auth.status, 200);
-        assert.equal(modelsRes.status, 200);
         const result = {
             html: await htmlRes.text(),
             css: await cssRes.text(),
             js: await jsRes.text(),
             state: await auth.json(),
-            models: await modelsRes.json(),
+            modelsFirst,
+            modelsCached,
+            modelsRefreshed,
+            modelsAfterRefresh,
+            listCalls: state.listCalls,
             logs: state.logs,
             hasHook: typeof state.hook === "function",
         };
@@ -1130,8 +1204,19 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
     assert.equal(parsed.state.config.enabled, false);
     assert.equal(parsed.state.config.enableLogging, false);
     assert.equal(parsed.logs.length, 0, "default enableLogging: false must emit zero session.log calls");
-    assert.equal(parsed.models.selectionPolicy.ready, true);
-    assert.deepEqual(parsed.models.selectionPolicy.models[0].reasoningEfforts, ["high"]);
+    assert.equal(parsed.modelsFirst.fromCache, false);
+    assert.equal(parsed.modelsFirst.list[0].id, "m1");
+    assert.equal(parsed.modelsFirst.selectionPolicy.ready, true);
+    assert.deepEqual(parsed.modelsFirst.selectionPolicy.models[0].reasoningEfforts, ["high"]);
+    assert.equal(parsed.modelsCached.fromCache, true);
+    assert.equal(parsed.modelsCached.list[0].id, "m1");
+    assert.equal(parsed.modelsRefreshed.fromCache, false);
+    assert.equal(parsed.modelsRefreshed.list[0].id, "m2");
+    assert.equal(parsed.modelsAfterRefresh.fromCache, true);
+    assert.equal(parsed.modelsAfterRefresh.list[0].id, "m2");
+    assert.deepEqual(parsed.listCalls, [null, { skipCache: true }]);
+    const cacheOnDisk = JSON.parse(await readFile(join(copilotHome, "extensions", "startup-overrides", "artifacts", "models-cache.json"), "utf8"));
+    assert.equal(cacheOnDisk.list[0].id, "m2");
 });
 
 test("enableLogging toggle controls session.log emission in the extension entrypoint", async (t) => {

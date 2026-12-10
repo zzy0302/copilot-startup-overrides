@@ -1,4 +1,5 @@
 const token = location.hash.slice(1);
+const CUSTOM_MODEL = "__custom__";
 const fallbackEfforts = ["none", "low", "medium", "high", "xhigh", "max"];
 const fallbackContextTiers = [
     { value: "default", name: "Default" },
@@ -12,6 +13,7 @@ const fallbackFusionTiers = [
 
 let revision;
 let catalogData = null;
+let savedModelId = "";
 
 const el = (id) => document.getElementById(id);
 const message = el("message");
@@ -31,13 +33,13 @@ async function request(path, body) {
     return value;
 }
 
-function setSelectOptions(select, options, currentValue, { allowEmpty = true } = {}) {
+function setSelectOptions(select, options, currentValue, { allowEmpty = true, emptyLabel = "不覆盖" } = {}) {
     const prev = currentValue ?? select.value ?? "";
     select.replaceChildren();
     if (allowEmpty) {
         const empty = document.createElement("option");
         empty.value = "";
-        empty.textContent = "不覆盖";
+        empty.textContent = emptyLabel;
         select.append(empty);
     }
     const values = new Set([""]);
@@ -71,6 +73,12 @@ function parseOverrideModels(text) {
         }
     }
     return result;
+}
+
+function selectedModelId() {
+    const picked = el("model").value;
+    if (picked === CUSTOM_MODEL) return el("customModel").value.trim();
+    return picked.trim();
 }
 
 function formatTokens(n) {
@@ -158,8 +166,47 @@ function buildTierOptions() {
     };
 }
 
+function renderModelSelects(desiredModel) {
+    const modelSelect = el("model");
+    const pickerSelect = el("overrideModelPicker");
+    const currentSelection = desiredModel ?? modelSelect.value;
+    const isCustomMode = currentSelection === CUSTOM_MODEL;
+
+    const catalogEntries = [];
+    const seen = new Set(["", "auto", "fusion", CUSTOM_MODEL]);
+    for (const model of catalogData?.list || []) {
+        if (model && typeof model.id === "string" && !seen.has(model.id)) {
+            seen.add(model.id);
+            catalogEntries.push({ value: model.id, label: model.name || model.id });
+        }
+    }
+
+    const modelOptions = [
+        { value: "auto", label: "Auto" },
+        { value: "fusion", label: "Copilot Fusion" },
+        ...catalogEntries,
+    ];
+    const extraSaved = [currentSelection, savedModelId].find(
+        (id) => id && id !== CUSTOM_MODEL && !seen.has(id),
+    );
+    if (extraSaved) {
+        modelOptions.push({ value: extraSaved, label: extraSaved });
+    }
+    modelOptions.push({ value: CUSTOM_MODEL, label: "自定义模型…" });
+
+    setSelectOptions(modelSelect, modelOptions, currentSelection, { allowEmpty: true, emptyLabel: "不覆盖" });
+    el("customModelWrap").hidden = !isCustomMode;
+
+    const pickerOptions = catalogEntries.map((m) => ({ value: m.value, label: m.label }));
+    setSelectOptions(pickerSelect, pickerOptions, "", { allowEmpty: true, emptyLabel: "选择模型追加" });
+    pickerSelect.disabled = pickerOptions.length === 0;
+}
+
 function syncDynamicControls(values = {}) {
-    const modelId = el("model").value.trim();
+    const isCustom = el("model").value === CUSTOM_MODEL;
+    el("customModelWrap").hidden = !isCustom;
+    const modelId = selectedModelId();
+
     const autoTierEl = el("autoTier");
     const fusionTierEl = el("fusionTier");
     const effortEl = el("reasoningEffort");
@@ -199,43 +246,30 @@ function syncDynamicControls(values = {}) {
     }
 }
 
-function renderCatalog() {
-    const list = el("models");
-    list.replaceChildren();
-    const seen = new Set();
-    const add = (id, label) => {
-        if (!id || seen.has(id)) return;
-        seen.add(id);
-        const option = document.createElement("option");
-        option.value = id;
-        option.label = label || id;
-        list.append(option);
-    };
-    add("auto", "Auto");
-    add("fusion", "Copilot Fusion");
-    for (const model of catalogData?.list || []) {
-        if (model && typeof model.id === "string") add(model.id, model.name || model.id);
-    }
-}
-
-async function loadModels({ silent = false } = {}) {
-    const catalog = await request("/models");
+async function loadModels({ refresh = false, silent = false } = {}) {
+    const catalog = refresh
+        ? await request("/models/refresh", {})
+        : await request("/models");
     if (!Array.isArray(catalog.list)) throw new Error("运行时返回了无法识别的模型目录。");
     catalogData = catalog;
-    renderCatalog();
+    renderModelSelects();
     syncDynamicControls();
-    if (!silent) notify(`已加载 ${el("models").children.length} 个模型`);
+    if (!silent) {
+        notify(`已刷新 ${catalog.list.length} 个模型`);
+    }
 }
 
 async function refresh() {
     const state = await request("/state");
     revision = state.revision;
     const cfg = state.config;
+    savedModelId = cfg.model || "";
     el("enabled").checked = Boolean(cfg.enabled);
     el("applyOnStart").checked = Boolean(cfg.applyOnStart);
     el("applyOnResume").checked = Boolean(cfg.applyOnResume);
     el("enableLogging").checked = Boolean(cfg.enableLogging);
-    el("model").value = cfg.model || "";
+    el("customModel").value = "";
+    renderModelSelects(savedModelId);
     el("mode").value = cfg.mode || "";
     el("unmatchedModelBehavior").value = cfg.unmatchedModelBehavior || "protect";
     el("overrideModels").value = Array.isArray(cfg.overrideModels) ? cfg.overrideModels.join("\n") : "";
@@ -255,8 +289,14 @@ async function run(action) {
     finally { for (const button of document.querySelectorAll("button")) button.disabled = false; }
 }
 
-el("model").addEventListener("input", () => syncDynamicControls());
-el("model").addEventListener("change", () => syncDynamicControls());
+el("model").addEventListener("change", () => {
+    syncDynamicControls();
+    if (el("model").value === CUSTOM_MODEL && typeof el("customModel").focus === "function") {
+        el("customModel").focus();
+    }
+});
+el("customModel").addEventListener("input", () => syncDynamicControls());
+el("customModel").addEventListener("change", () => syncDynamicControls());
 el("autoTier").addEventListener("change", () => {
     if (el("autoTier").value) el("fusionTier").value = "";
 });
@@ -275,7 +315,7 @@ el("overrideModelPicker").addEventListener("change", () => {
 el("settings").addEventListener("submit", (event) => {
     event.preventDefault();
     void run(async () => {
-        const model = el("model").value.trim();
+        const model = selectedModelId();
         const config = {
             enabled: el("enabled").checked,
             applyOnStart: el("applyOnStart").checked,
@@ -293,6 +333,15 @@ el("settings").addEventListener("submit", (event) => {
         };
         const result = await request("/config", { config, revision });
         revision = result.revision;
+        savedModelId = result.config.model || "";
+        el("customModel").value = "";
+        renderModelSelects(savedModelId);
+        syncDynamicControls({
+            autoTier: result.config.autoTier || "",
+            fusionTier: result.config.fusionTier || "",
+            reasoningEffort: result.config.reasoningEffort || "",
+            contextTier: result.config.contextTier || "",
+        });
         notify("已保存");
     });
 });
@@ -302,7 +351,7 @@ el("refresh").addEventListener("click", () => void run(async () => {
     notify("已刷新");
 }));
 
-el("load-models").addEventListener("click", () => void run(() => loadModels({ silent: false })));
+el("load-models").addEventListener("click", () => void run(() => loadModels({ refresh: true, silent: false })));
 
 el("apply").addEventListener("click", () => void run(async () => {
     const state = await request("/apply", {});
@@ -313,7 +362,7 @@ el("apply").addEventListener("click", () => void run(async () => {
 void run(async () => {
     await refresh();
     try {
-        await loadModels({ silent: true });
+        await loadModels({ refresh: false, silent: true });
     } catch (error) {
         notify(error.message, true);
     }
