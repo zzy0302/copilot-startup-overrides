@@ -17,6 +17,7 @@ export const defaults = Object.freeze({
     unmatchedModelBehavior: "protect",
     enableLogging: false,
     receiptRetentionDays: 14,
+    language: "auto",
 });
 
 const coreConfigKeys = ["enabled", "model", "mode", "reasoningEffort", "contextTier"];
@@ -59,6 +60,9 @@ export function validateConfig(value) {
     if (!["", "default", "long_context"].includes(merged.contextTier)) throw new Error("Invalid contextTier.");
     if (!["protect", "override"].includes(merged.unmatchedModelBehavior)) {
         throw new Error("Invalid unmatchedModelBehavior.");
+    }
+    if (!["auto", "en", "zh"].includes(merged.language)) {
+        throw new Error("Invalid language.");
     }
     if (typeof merged.receiptRetentionDays !== "number" || !Number.isInteger(merged.receiptRetentionDays) ||
         merged.receiptRetentionDays < 1 || merged.receiptRetentionDays > 365) {
@@ -157,6 +161,19 @@ export function configStore(path) {
                     throw new Error("Configuration changed in another panel. Reload before saving.");
                 }
                 await writeJson(path, normalized);
+                return this.read();
+            });
+        },
+        async saveLanguage(language, expectedRevision) {
+            if (!["auto", "en", "zh"].includes(language)) throw new Error("Invalid language.");
+            if (typeof expectedRevision !== "string") throw new Error("A fresh configuration revision is required.");
+            return withLock(path, async () => {
+                const current = await this.read();
+                if (current.revision !== expectedRevision) {
+                    throw new Error("Configuration changed in another panel. Reload before saving.");
+                }
+                if (current.config.language === language) return current;
+                await writeJson(path, { ...current.config, language });
                 return this.read();
             });
         },

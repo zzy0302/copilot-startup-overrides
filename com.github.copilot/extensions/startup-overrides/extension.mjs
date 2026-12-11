@@ -31,6 +31,20 @@ async function logIfEnabled(message, level = "info") {
     }
 }
 
+function detectSystemLocale() {
+    const envLocale = process.env.COPILOT_LOCALE || process.env.GITHUB_LOCALE ||
+        process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || process.env.LANGUAGE;
+    if (envLocale && typeof envLocale === "string") {
+        const cleaned = envLocale.split(":")[0].split(".")[0].replace(/_/g, "-").trim();
+        if (cleaned && cleaned.toUpperCase() !== "C" && cleaned.toUpperCase() !== "POSIX") return cleaned;
+    }
+    try {
+        return Intl.DateTimeFormat().resolvedOptions().locale || "en";
+    } catch {
+        return "en";
+    }
+}
+
 function triggerCleanup(retentionDays) {
     void cleanupExpiredReceipts(receiptsDir, {
         retentionDays,
@@ -44,13 +58,16 @@ const api = {
             store.read(), session.rpc.model.getCurrent(), session.rpc.mode.get(),
         ]);
         loggingEnabled = settings.config.enableLogging;
-        return { ...settings, current: { model, mode }, lastAttempt };
+        return { ...settings, locale: detectSystemLocale(), current: { model, mode }, lastAttempt };
     },
     async save(config, revision) {
         const saved = await store.save(config, revision);
         loggingEnabled = saved.config.enableLogging;
         triggerCleanup(saved.config.receiptRetentionDays);
         return saved;
+    },
+    async setLanguage(language, revision) {
+        return store.saveLanguage(language, revision);
     },
     async models({ refresh = false } = {}) {
         if (!refresh) {
@@ -95,13 +112,13 @@ const api = {
 
 const canvas = createCanvas({
     id: "startup-overrides",
-    displayName: "启动参数覆盖",
-    description: "配置用户级启动/恢复时一次性的模型、模式和推理参数覆盖。",
+    displayName: "Startup Overrides",
+    description: "Configure one-shot startup and resume overrides for model, mode, reasoning effort, and context tier.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     actions: [
-        { name: "status", description: "读取持久配置、当前真实参数与本次应用结果。", handler: () => api.state() },
+        { name: "status", description: "Read persisted configuration, current live model/mode, and last apply result.", handler: () => api.state() },
         {
-            name: "save", description: "保存配置；仅用于下次启动/恢复，不立即修改当前会话。",
+            name: "save", description: "Save configuration for future session starts and resumes without modifying the current session.",
             inputSchema: {
                 type: "object", required: ["config", "revision"], additionalProperties: false,
                 properties: { config: { type: "object" }, revision: { type: "string" } },
@@ -110,7 +127,7 @@ const canvas = createCanvas({
         },
         {
             name: "models",
-            description: "读取当前会话模型目录（默认优先读本地缓存，传 refresh: true 强制刷新）。",
+            description: "List available models for the current session (reads local cache by default; pass refresh: true to force refresh).",
             inputSchema: {
                 type: "object",
                 additionalProperties: false,
@@ -119,7 +136,7 @@ const canvas = createCanvas({
             handler: ({ input } = {}) => api.models({ refresh: Boolean(input?.refresh) }),
         },
         {
-            name: "apply_once", description: "用户明确要求试用已保存配置时，仅在当前会话手动应用一次；不会开启循环。",
+            name: "apply_once", description: "Apply the saved configuration once to the current session when explicitly requested by the user.",
             handler: () => api.apply(),
         },
     ],
@@ -129,7 +146,7 @@ const canvas = createCanvas({
             entry = await startServer(api);
             servers.set(instanceId, entry);
         }
-        return { title: "启动参数覆盖", url: entry.url };
+        return { title: "Startup Overrides", url: entry.url };
     },
     onClose: async ({ instanceId }) => {
         const entry = servers.get(instanceId);
@@ -146,15 +163,6 @@ let apply;
 
 session = await joinSession({
     canvases: { definitions: [canvas] },
-    interaction: {
-        commands: [{
-            name: "startup-overrides",
-            description: "打开启动参数覆盖配置",
-            handler: async () => {
-                await session.rpc.canvas.open({ canvasId: "startup-overrides", instanceId: "startup-overrides-settings" });
-            },
-        }],
-    },
     hooks: {
         handlers: {
             onUserPromptSubmitted: async () => {

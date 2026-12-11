@@ -39,7 +39,11 @@ export async function startServer(api, inlineAssets) {
             if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) {
                 return json(403, { error: "Invalid canvas token." });
             }
-            if (req.method === "GET" && url.pathname === "/state") return json(200, await api.state());
+            if (req.method === "GET" && url.pathname === "/state") {
+                const state = await api.state();
+                const acceptLanguage = req.headers["accept-language"];
+                return json(200, acceptLanguage ? { ...state, acceptLanguage } : state);
+            }
             if (req.method === "GET" && url.pathname === "/models") {
                 return json(200, await api.models({ refresh: url.searchParams.get("refresh") === "1" }));
             }
@@ -47,15 +51,19 @@ export async function startServer(api, inlineAssets) {
                 return json(200, await api.models({ refresh: true }));
             }
             if (req.method === "POST" && url.pathname === "/apply") return json(200, await api.apply());
-            if (req.method === "POST" && url.pathname === "/config") {
+            if (req.method === "POST" && (url.pathname === "/config" || url.pathname === "/language")) {
                 if (req.headers["content-type"] !== "application/json") return json(415, { error: "Expected application/json." });
                 let body = "";
                 for await (const chunk of req) {
                     body += chunk;
                     if (Buffer.byteLength(body) > 32768) return json(413, { error: "Request too large." });
                 }
-                const { config, revision } = JSON.parse(body);
-                return json(200, await api.save(config, revision));
+                const parsed = JSON.parse(body);
+                if (url.pathname === "/language") {
+                    if (typeof api.setLanguage !== "function") return json(404, { error: "Not found." });
+                    return json(200, await api.setLanguage(parsed.language, parsed.revision));
+                }
+                return json(200, await api.save(parsed.config, parsed.revision));
             }
             return json(404, { error: "Not found." });
         } catch (error) {

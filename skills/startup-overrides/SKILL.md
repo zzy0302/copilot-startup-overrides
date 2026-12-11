@@ -24,6 +24,6 @@ After opening the canvas, call `invoke_canvas_action` with `instanceId: "startup
   - `model` (`""`, `"auto"`, `"fusion"`, or concrete model ID), `autoTier` (`""` or tier ID), `fusionTier` (`""` | `"standard"` | `"high"` | `"max"`; mutually exclusive with `autoTier`, and `autoTier` cannot be set when `model === "fusion"`)
   - `mode` (`""` | `"interactive"` | `"plan"` | `"autopilot"`), `reasoningEffort` (`""` or model-supported level), `contextTier` (`""` | `"default"` | `"long_context"`)
   - `overrideModels` (string[], source model IDs allowed to be overridden), `unmatchedModelBehavior` (`"protect"` | `"override"`, default `"protect"`)
-  - `enableLogging` (boolean, default `false`), `receiptRetentionDays` (integer `1`..`365`, default `14`)
+  - `enableLogging` (boolean, default `false`), `receiptRetentionDays` (integer `1`..`365`, default `14`), `language` (`"auto"` | `"en"` | `"zh"`, default `"auto"`)
   Use `""` for fields not overridden. Saved settings apply to future session starts/resumes and do not change the current session.
 - `apply_once`: invoke **only** when the user explicitly asks to apply the saved configuration immediately to the current session (bypasses `applyOnStart`/`applyOnResume`).

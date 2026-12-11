@@ -1,112 +1,121 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>启动参数覆盖</title>
+  <title>Startup Overrides</title>
   <link rel="stylesheet" href="ui.css">
   <script src="ui.js" defer></script>
 </head>
 <body>
   <main>
     <header class="bar">
-      <h1>启动参数覆盖</h1>
-      <label class="toggle"><input id="enabled" type="checkbox"> 启用</label>
+      <h1 id="lbl-title">Startup Overrides</h1>
+      <div class="bar-controls">
+        <div class="select-wrap lang-select">
+          <select id="language" aria-label="Language">
+            <option value="auto">Auto</option>
+            <option value="en">English</option>
+            <option value="zh">中文</option>
+          </select>
+        </div>
+        <label class="toggle"><input id="enabled" type="checkbox"><span id="lbl-enabled">Enabled</span></label>
+      </div>
     </header>
     <form id="settings">
       <div class="row toggles">
-        <label class="toggle"><input id="applyOnStart" type="checkbox"> 新会话启动应用</label>
-        <label class="toggle"><input id="applyOnResume" type="checkbox"> 恢复会话应用</label>
-        <label class="toggle"><input id="enableLogging" type="checkbox"> 写入会话日志</label>
+        <label class="toggle"><input id="applyOnStart" type="checkbox"><span id="lbl-applyOnStart">Apply on start</span></label>
+        <label class="toggle"><input id="applyOnResume" type="checkbox"><span id="lbl-applyOnResume">Apply on resume</span></label>
+        <label class="toggle"><input id="enableLogging" type="checkbox"><span id="lbl-enableLogging">Session logs</span></label>
       </div>
 
       <div class="row model-row">
-        <label class="grow">模型
+        <label class="grow"><span id="lbl-model">Model</span>
           <div class="select-wrap">
             <select id="model">
-              <option value="">不覆盖</option>
+              <option value="">No override</option>
               <option value="auto">Auto</option>
               <option value="fusion">Copilot Fusion</option>
-              <option value="__custom__">自定义模型…</option>
+              <option value="__custom__">Custom model…</option>
             </select>
           </div>
         </label>
-        <button id="load-models" type="button">刷新模型</button>
+        <button id="load-models" type="button">Refresh models</button>
       </div>
 
-      <label id="customModelWrap" hidden>自定义模型 ID
-        <input id="customModel" type="text" maxlength="160" placeholder="输入模型 ID">
+      <label id="customModelWrap" hidden><span id="lbl-customModel">Custom model ID</span>
+        <input id="customModel" type="text" maxlength="160" placeholder="Enter model ID">
       </label>
 
       <div id="tier-row" class="grid two" hidden>
-        <label id="autoTierWrap">Auto 档位
+        <label id="autoTierWrap"><span id="lbl-autoTier">Auto tier</span>
           <div class="select-wrap">
-            <select id="autoTier"><option value="">不覆盖</option></select>
+            <select id="autoTier"><option value="">No override</option></select>
           </div>
         </label>
-        <label id="fusionTierWrap">Fusion 档位
+        <label id="fusionTierWrap"><span id="lbl-fusionTier">Fusion tier</span>
           <div class="select-wrap">
-            <select id="fusionTier"><option value="">不覆盖</option></select>
+            <select id="fusionTier"><option value="">No override</option></select>
           </div>
         </label>
       </div>
 
       <div id="model-params-row" class="grid two">
-        <label>推理强度
+        <label><span id="lbl-reasoningEffort">Reasoning effort</span>
           <div class="select-wrap">
-            <select id="reasoningEffort"><option value="">不覆盖</option></select>
+            <select id="reasoningEffort"><option value="">No override</option></select>
           </div>
         </label>
-        <label>上下文
+        <label><span id="lbl-contextTier">Context</span>
           <div class="select-wrap">
-            <select id="contextTier"><option value="">不覆盖</option></select>
+            <select id="contextTier"><option value="">No override</option></select>
           </div>
         </label>
       </div>
 
       <div class="grid two">
-        <label>模式
+        <label><span id="lbl-mode">Mode</span>
           <div class="select-wrap">
             <select id="mode">
-              <option value="">不覆盖</option>
+              <option value="">No override</option>
               <option value="interactive">Interactive</option>
               <option value="plan">Plan</option>
               <option value="autopilot">Autopilot</option>
             </select>
           </div>
         </label>
-        <label>未匹配模型
+        <label><span id="lbl-unmatchedModelBehavior">Unmatched model</span>
           <div class="select-wrap">
             <select id="unmatchedModelBehavior">
-              <option value="protect">保护</option>
-              <option value="override">覆盖</option>
+              <option value="protect">Protect</option>
+              <option value="override">Override</option>
             </select>
           </div>
         </label>
       </div>
 
       <div class="grid two">
-        <label>允许覆盖的源模型
-          <textarea id="overrideModels" rows="2" placeholder="逗号或换行分隔"></textarea>
+        <label><span id="lbl-overrideModels">Allowed source models</span>
+          <textarea id="overrideModels" rows="2" placeholder="Comma or newline separated"></textarea>
         </label>
         <div class="stack">
-          <label>快捷加入源模型
+          <label><span id="lbl-overrideModelPicker">Quick-add source model</span>
             <div class="select-wrap">
               <select id="overrideModelPicker">
-                <option value="">选择模型追加</option>
+                <option value="">Select model to add</option>
               </select>
             </div>
           </label>
-          <label>记录保留天数
+          <label><span id="lbl-receiptRetentionDays">Receipt retention (days)</span>
             <input id="receiptRetentionDays" type="number" min="1" max="365" step="1">
           </label>
         </div>
       </div>
 
       <div class="buttons">
-        <button type="submit" id="save">保存</button>
-        <button type="button" id="refresh">刷新</button>
-        <button type="button" id="apply">立即应用一次</button>
+        <button type="submit" id="save">Save</button>
+        <button type="button" id="refresh">Refresh</button>
+        <button type="button" id="apply">Apply once</button>
       </div>
     </form>
     <p id="message" role="status" aria-live="polite"></p>

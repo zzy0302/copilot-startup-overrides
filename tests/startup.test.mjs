@@ -565,6 +565,8 @@ test("v1 config backward compatibility, v2 defaults, deduplication, and validati
         enabled({ autoTier: "efficiency", fusionTier: "high" }),
         enabled({ model: "fusion", autoTier: "efficiency" }),
         enabled({ unmatchedModelBehavior: "ignore" }),
+        enabled({ language: "fr" }),
+        enabled({ language: 123 }),
         enabled({ receiptRetentionDays: 0 }),
         enabled({ receiptRetentionDays: 366 }),
         enabled({ receiptRetentionDays: 1.5 }),
@@ -577,6 +579,13 @@ test("v1 config backward compatibility, v2 defaults, deduplication, and validati
     ]) {
         assert.throws(() => validateConfig(config), JSON.stringify(config));
     }
+
+    assert.equal(loaded.config.language, "auto");
+    const langSaved = await store.saveLanguage("en", loaded.revision);
+    assert.equal(langSaved.config.language, "en");
+    assert.equal(langSaved.config.model, "gemini-4-neon");
+    await assert.rejects(store.saveLanguage("zh", loaded.revision), /changed in another panel/);
+    await assert.rejects(store.saveLanguage("de", langSaved.revision), /Invalid language/);
 
     await writeFile(join(dir, "config.json"), "{bad");
     await assert.rejects(store.read(), SyntaxError);
@@ -838,6 +847,7 @@ test("loopback UI supports authenticated save/read, GET /models?refresh=1, POST 
     const modelCalls = [];
     const entry = await startServer({
         state: () => store.read(), save: (c, r) => store.save(c, r),
+        setLanguage: (lang, r) => store.saveLanguage(lang, r),
         models: async (opts = {}) => { modelCalls.push(opts); return { list: [], fromCache: !opts.refresh }; },
         apply: async () => ({ status: "disabled" }),
     });
@@ -866,6 +876,16 @@ test("loopback UI supports authenticated save/read, GET /models?refresh=1, POST 
     })).status, 400);
     assert.equal((await fetch(new URL("config", url), {
         method: "POST", headers, body: JSON.stringify({ config: { ...defaults, mode: "invalid" }, revision: state.revision }),
+    })).status, 400);
+    const langRes = await fetch(new URL("language", url), {
+        method: "POST", headers, body: JSON.stringify({ language: "zh", revision: state.revision }),
+    });
+    assert.equal(langRes.status, 200);
+    const langBody = await langRes.json();
+    assert.equal(langBody.config.language, "zh");
+    assert.equal(langBody.config.mode, "plan");
+    assert.equal((await fetch(new URL("language", url), {
+        method: "POST", headers, body: JSON.stringify({ language: "fr", revision: langBody.revision }),
     })).status, 400);
 });
 
@@ -940,9 +960,17 @@ test("canvas script uses unified selects, supports custom model input, refreshes
         overrideModels: ["gpt-6.1-sol"],
     };
     const requests = [];
+    const doc = {
+        title: "",
+        documentElement: { lang: "en" },
+        getElementById: get,
+        querySelectorAll: () => [],
+        createElement: element,
+    };
     runInNewContext(await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.js", import.meta.url), "utf8"), {
         location: { hash: "#token" },
-        document: { getElementById: get, querySelectorAll: () => [], createElement: element },
+        navigator: { languages: ["en-US", "en"], language: "en-US" },
+        document: doc,
         fetch: async (path, options) => {
             requests.push({ path, options });
             if (path === "/config") {
@@ -950,17 +978,27 @@ test("canvas script uses unified selects, supports custom model input, refreshes
                 savedConfig = body.config;
                 return { ok: true, json: async () => ({ config: savedConfig, revision: "rev-2" }) };
             }
+            if (path === "/language") {
+                const body = JSON.parse(options.body);
+                savedConfig = { ...savedConfig, language: body.language };
+                return { ok: true, json: async () => ({ config: savedConfig, revision: "rev-lang" }) };
+            }
             return {
                 ok: true,
                 json: async () => path === "/models" || path === "/models/refresh"
                     ? catalogue
-                    : { config: savedConfig, revision: "rev-1", current: {}, lastAttempt: {} },
+                    : { config: savedConfig, revision: "rev-1", locale: "en-US", current: {}, lastAttempt: {} },
             };
         },
     });
     const settle = () => new Promise((resolve) => setImmediate(resolve));
     await settle();
     await settle();
+
+    // Default auto language follows navigator en-US
+    assert.equal(doc.documentElement.lang, "en");
+    assert.equal(get("lbl-title").textContent, "Startup Overrides");
+    assert.equal(get("save").textContent, "Save");
 
     // Auto-loaded GET /models populates #model and #overrideModelPicker selects
     assert.equal(requests.some((r) => r.path === "/models" && !r.options.method), true);
@@ -985,17 +1023,30 @@ test("canvas script uses unified selects, supports custom model input, refreshes
     assert.deepEqual(get("reasoningEffort").children.map((c) => c.value), ["", "low", "high"]);
     assert.deepEqual(get("contextTier").children.map((c) => c.value), ["", "default", "long_context"]);
 
-    // Switching to fusion hides autoTier and marks unavailable tier
+    // Switching to fusion hides autoTier and marks unavailable tier (English)
     get("model").value = "fusion";
     get("model").handlers.change();
     assert.equal(get("tier-row").hidden, false);
     assert.equal(get("autoTierWrap").hidden, true);
     assert.equal(get("model-params-row").hidden, true);
-    const maxOpt = get("fusionTier").children.find((c) => c.value === "max");
-    assert.equal(maxOpt.disabled, true);
-    assert.match(maxOpt.textContent, /不可用/);
+    const maxOptEn = get("fusionTier").children.find((c) => c.value === "max");
+    assert.equal(maxOptEn.disabled, true);
+    assert.match(maxOptEn.textContent, /Unavailable/);
 
-    // Selecting __custom__ reveals customModel input and saves its value (and retains non-catalog model in select)
+    // Switching language to zh translates immediately, persists via POST /language, and preserves selected model
+    get("language").value = "zh";
+    get("language").handlers.change();
+    await settle();
+    assert.equal(doc.documentElement.lang, "zh-CN");
+    assert.equal(get("lbl-title").textContent, "启动参数覆盖");
+    assert.equal(get("save").textContent, "保存");
+    assert.equal(get("model").value, "fusion");
+    const maxOptZh = get("fusionTier").children.find((c) => c.value === "max");
+    assert.match(maxOptZh.textContent, /不可用/);
+    assert.equal(requests.at(-1).path, "/language");
+    assert.deepEqual(JSON.parse(requests.at(-1).options.body), { language: "zh", revision: "rev-1" });
+
+    // Selecting __custom__ reveals customModel input and saves its value with updated revision
     get("model").value = "__custom__";
     get("model").handlers.change();
     assert.equal(get("customModelWrap").hidden, false);
@@ -1004,6 +1055,8 @@ test("canvas script uses unified selects, supports custom model input, refreshes
     get("settings").handlers.submit({ preventDefault() {} });
     await settle();
     assert.equal(savedConfig.model, "acme/private-model");
+    assert.equal(savedConfig.language, "zh");
+    assert.equal(JSON.parse(requests.at(-1).options.body).revision, "rev-lang");
     assert.equal(get("model").value, "acme/private-model");
     assert.equal(get("customModelWrap").hidden, true);
     assert.ok(get("model").children.some((c) => c.value === "acme/private-model"));
@@ -1021,20 +1074,48 @@ test("canvas script uses unified selects, supports custom model input, refreshes
     assert.equal(requests.at(-1).options.method, "POST");
     assert.equal(get("model").value, "acme/private-model");
 
-    // Invalid catalogue reports error
+    // Invalid catalogue reports localized error
     catalogue = {};
     get("load-models").handlers.click();
     await settle();
     assert.match(get("message").textContent, /无法识别/);
     assert.equal(requests.at(-1).options.headers.Authorization, "Bearer token");
 
+    // Auto language falls back to host system locale when navigator is absent (zh-CN)
+    const zhElements = new Map();
+    const zhGet = (id) => {
+        if (!zhElements.has(id)) zhElements.set(id, element());
+        return zhElements.get(id);
+    };
+    const zhDoc = {
+        title: "",
+        documentElement: { lang: "en" },
+        getElementById: zhGet,
+        querySelectorAll: () => [],
+        createElement: element,
+    };
+    runInNewContext(await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.js", import.meta.url), "utf8"), {
+        location: { hash: "#token" },
+        document: zhDoc,
+        fetch: async (path) => ({
+            ok: true,
+            json: async () => path === "/models"
+                ? { list: [] }
+                : { config: { ...defaults, language: "auto" }, revision: "rev-z", locale: "zh-CN", current: {}, lastAttempt: {} },
+        }),
+    });
+    await settle();
+    await settle();
+    assert.equal(zhDoc.documentElement.lang, "zh-CN");
+    assert.equal(zhGet("lbl-title").textContent, "启动参数覆盖");
+
     // Verify ui.html has no datalist and wraps every select in .select-wrap
     const uiHtml = await readFile(new URL("../com.github.copilot/extensions/startup-overrides/ui.html", import.meta.url), "utf8");
     assert.doesNotMatch(uiHtml, /<datalist/i);
     const selectCount = (uiHtml.match(/<select\b/g) || []).length;
-    const wrapCount = (uiHtml.match(/class="select-wrap"/g) || []).length;
+    const wrapCount = (uiHtml.match(/class="select-wrap(?:\s|")/g) || []).length;
     assert.equal(selectCount, wrapCount);
-    assert.equal(selectCount, 8);
+    assert.equal(selectCount, 9);
 });
 
 test("plugin.json and SKILL.md satisfy Agent Plugins 1.0.0 metadata and eager layout rules", async () => {
@@ -1046,6 +1127,8 @@ test("plugin.json and SKILL.md satisfy Agent Plugins 1.0.0 metadata and eager la
     assert.equal(manifest.$schema, "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json");
     assert.match(manifest.name, /^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/);
     assert.equal(manifest.name, "startup-overrides");
+    assert.equal(manifest.license, "MIT");
+    assert.equal(manifest.homepage, manifest.repository);
     assert.ok(Object.keys(manifest).every((key) => allowedKeys.has(key)), "plugin.json contains disallowed keys");
     assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.every((k) => typeof k === "string"));
 
@@ -1109,12 +1192,13 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
         import assert from "node:assert/strict";
         import { pathToFileURL } from "node:url";
 
-        const state = { canvas: null, hook: null, mode: "interactive", model: { modelId: "orig" }, logs: [], listCalls: [] };
+        const state = { canvas: null, hook: null, commands: null, mode: "interactive", model: { modelId: "orig" }, logs: [], listCalls: [] };
         globalThis.__mockSdk = {
             createCanvas(def) { return def; },
             async joinSession(opts) {
                 state.canvas = opts.canvases.definitions[0];
                 state.hook = opts.hooks.handlers.onUserPromptSubmitted;
+                state.commands = opts.interaction?.commands ?? null;
                 return {
                     sessionId: "bundle-smoke",
                     on() {},
@@ -1190,6 +1274,7 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
             listCalls: state.listCalls,
             logs: state.logs,
             hasHook: typeof state.hook === "function",
+            commands: state.commands,
         };
         await state.canvas.onClose({ instanceId: "bundle-panel" });
         process.stdout.write(JSON.stringify(result));
@@ -1201,6 +1286,7 @@ test("single-file bundle is self-contained, passes syntax check, and serves inli
     assert.equal(parsed.css, sourceUiCss);
     assert.equal(parsed.js, sourceUiJs);
     assert.equal(parsed.hasHook, true);
+    assert.equal(parsed.commands, null, "extension must not register a duplicate /startup-overrides slash command alongside SKILL.md");
     assert.equal(parsed.state.config.enabled, false);
     assert.equal(parsed.state.config.enableLogging, false);
     assert.equal(parsed.logs.length, 0, "default enableLogging: false must emit zero session.log calls");

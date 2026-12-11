@@ -1,9 +1,11 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "startup-overrides",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Override Copilot session startup and resume model, mode, reasoning effort, and context tier via a configurable canvas.",
+  "homepage": "https://github.com/zzy0302/copilot-startup-overrides",
   "repository": "https://github.com/zzy0302/copilot-startup-overrides",
+  "license": "MIT",
   "keywords": [
     "copilot",
     "startup",
