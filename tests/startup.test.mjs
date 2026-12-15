@@ -687,6 +687,63 @@ test("explicit model protection respects overrideModels and unmatchedModelBehavi
     const apply4 = createLifecycle({ session: session4, store: store4, receiptPath: receiptPath4, report: async () => {} });
     await apply4.initialize([{ type: "session.start", id: "start-force", data: { selectedModel: "claude-opus-4" } }]);
     assert.equal(session4.current.modelId, "gemini-4-neon");
+
+    // 5. overrideModels supports virtual source models "auto" and "fusion" (including fusion backed by modelId: "auto")
+    const fusionCatalog = {
+        list: [],
+        auto: {
+            defaultTier: "balance",
+            tiers: [
+                { id: "efficiency", displayName: "Efficiency", type: "auto", status: { enabled: true } },
+                { id: "balance", displayName: "Standard", type: "auto", fusionTier: "standard", status: { enabled: true } },
+                { id: "hydrafusion", displayName: "High", type: "fusion", fusionTier: "high", status: { enabled: true } },
+            ],
+        },
+    };
+    const { store: storeAuto, receiptPath: receiptAuto } = await fixture(t);
+    await storeAuto.save(enabled({ model: "gemini-4-neon", overrideModels: ["auto"], unmatchedModelBehavior: "protect" }), "missing");
+    const sessionAuto = fakeSession();
+    sessionAuto.current.modelId = "auto";
+    const applyAuto = createLifecycle({ session: sessionAuto, store: storeAuto, receiptPath: receiptAuto, report: async () => {} });
+    await applyAuto.initialize([{ type: "session.start", id: "start-auto", data: { selectedModel: "auto" } }]);
+    assert.equal(sessionAuto.current.modelId, "gemini-4-neon");
+
+    const { store: storeFusion, receiptPath: receiptFusion } = await fixture(t);
+    await storeFusion.save(enabled({ model: "gemini-4-neon", overrideModels: ["fusion"], unmatchedModelBehavior: "protect" }), "missing");
+    const sessionFusion = fakeSession();
+    sessionFusion.rpc.model.list = async () => fusionCatalog;
+    Object.assign(sessionFusion.current, { modelId: "auto", autoTier: "hydrafusion" });
+    const applyFusion = createLifecycle({ session: sessionFusion, store: storeFusion, receiptPath: receiptFusion, report: async () => {} });
+    await applyFusion.initialize([{ type: "session.start", id: "start-fusion-auto", data: { selectedModel: "auto" } }]);
+    assert.equal(sessionFusion.current.modelId, "gemini-4-neon");
+
+    const { store: storeFusionStd, receiptPath: receiptFusionStd } = await fixture(t);
+    await storeFusionStd.save(enabled({ model: "gemini-4-neon", overrideModels: ["fusion"], unmatchedModelBehavior: "protect" }), "missing");
+    const sessionFusionStd = fakeSession();
+    sessionFusionStd.rpc.model.list = async () => fusionCatalog;
+    Object.assign(sessionFusionStd.current, { modelId: "auto", autoTier: "balance" });
+    const applyFusionStd = createLifecycle({ session: sessionFusionStd, store: storeFusionStd, receiptPath: receiptFusionStd, report: async () => {} });
+    await applyFusionStd.initialize([{ type: "session.start", id: "start-fusion-std", data: { selectedModel: "auto" } }]);
+    assert.equal(sessionFusionStd.current.modelId, "gemini-4-neon");
+
+    const { store: storeFusionHydra, receiptPath: receiptFusionHydra } = await fixture(t);
+    await storeFusionHydra.save(enabled({ model: "gemini-4-neon", overrideModels: ["fusion"], unmatchedModelBehavior: "protect" }), "missing");
+    const sessionFusionHydra = fakeSession();
+    sessionFusionHydra.current.modelId = "hydrafusion";
+    const applyFusionHydra = createLifecycle({ session: sessionFusionHydra, store: storeFusionHydra, receiptPath: receiptFusionHydra, report: async () => {} });
+    await applyFusionHydra.initialize([{ type: "session.start", id: "start-fusion-hydra", data: { selectedModel: "hydrafusion" } }]);
+    assert.equal(sessionFusionHydra.current.modelId, "gemini-4-neon");
+
+    const { store: storePlainAuto, receiptPath: receiptPlainAuto } = await fixture(t);
+    await storePlainAuto.save(enabled({ model: "gemini-4-neon", overrideModels: ["fusion"], unmatchedModelBehavior: "protect" }), "missing");
+    const sessionPlainAuto = fakeSession();
+    sessionPlainAuto.rpc.model.list = async () => fusionCatalog;
+    Object.assign(sessionPlainAuto.current, { modelId: "auto", autoTier: "efficiency" });
+    const reportsPlainAuto = [];
+    const applyPlainAuto = createLifecycle({ session: sessionPlainAuto, store: storePlainAuto, receiptPath: receiptPlainAuto, report: async (r) => reportsPlainAuto.push(r) });
+    await applyPlainAuto.initialize([{ type: "session.start", id: "start-plain-auto", data: { selectedModel: "auto" } }]);
+    assert.equal(reportsPlainAuto.at(-1).status, "skipped_protected_model");
+    assert.equal(sessionPlainAuto.current.modelId, "auto");
 });
 
 test("auto and fusion tiers work via switchTo and standalone switchAutoTier/switchFusionTier with pendingAutoTier", async () => {
@@ -1007,7 +1064,7 @@ test("canvas script uses unified selects, supports custom model input, refreshes
     assert.equal(get("model").value, "gpt-6.2-sol");
     assert.equal(get("customModelWrap").hidden, true);
     const pickerValues = get("overrideModelPicker").children.map((c) => c.value);
-    assert.deepEqual(pickerValues, ["", "gpt-6.2-sol", "fallback-model"]);
+    assert.deepEqual(pickerValues, ["", "auto", "fusion", "gpt-6.2-sol", "fallback-model"]);
 
     // selectionPolicy populates reasoningEffort & contextTier AND preserves saved non-catalog value
     const effortValues = get("reasoningEffort").children.map((c) => c.value);
@@ -1061,10 +1118,16 @@ test("canvas script uses unified selects, supports custom model input, refreshes
     assert.equal(get("customModelWrap").hidden, true);
     assert.ok(get("model").children.some((c) => c.value === "acme/private-model"));
 
-    // Quick-add picker select appends deduplicated overrideModels and resets back to ""
+    // Quick-add picker select appends deduplicated overrideModels (including auto/fusion) and resets back to ""
     get("overrideModelPicker").value = "gpt-6.2-sol";
     get("overrideModelPicker").handlers.change();
-    assert.equal(get("overrideModels").value, "gpt-6.1-sol\ngpt-6.2-sol");
+    get("overrideModelPicker").value = "auto";
+    get("overrideModelPicker").handlers.change();
+    get("overrideModelPicker").value = "fusion";
+    get("overrideModelPicker").handlers.change();
+    get("overrideModelPicker").value = "auto";
+    get("overrideModelPicker").handlers.change();
+    assert.equal(get("overrideModels").value, "gpt-6.1-sol\ngpt-6.2-sol\nauto\nfusion");
     assert.equal(get("overrideModelPicker").value, "");
 
     // Clicking refresh calls POST /models/refresh and preserves current selected model

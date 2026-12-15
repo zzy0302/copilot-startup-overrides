@@ -293,11 +293,12 @@ function renderModelSelects(desiredModel) {
         }
     }
 
-    const modelOptions = [
+    const baseModels = [
         { value: "auto", label: "Auto" },
         { value: "fusion", label: "Copilot Fusion" },
         ...catalogEntries,
     ];
+    const modelOptions = [...baseModels];
     const extraSaved = [currentSelection, savedModelId].find(
         (id) => id && id !== CUSTOM_MODEL && !seen.has(id),
     );
@@ -309,7 +310,7 @@ function renderModelSelects(desiredModel) {
     setSelectOptions(modelSelect, modelOptions, currentSelection, { allowEmpty: true, emptyLabel: t("noOverride") });
     el("customModelWrap").hidden = !isCustomMode;
 
-    const pickerOptions = catalogEntries.map((m) => ({ value: m.value, label: m.label }));
+    const pickerOptions = baseModels.map((m) => ({ value: m.value, label: m.label }));
     setSelectOptions(pickerSelect, pickerOptions, "", { allowEmpty: true, emptyLabel: t("pickModelToAdd") });
     pickerSelect.disabled = pickerOptions.length === 0;
 }

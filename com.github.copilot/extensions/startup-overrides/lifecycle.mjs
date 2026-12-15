@@ -87,13 +87,54 @@ function extractEventModel(event) {
     return typeof value === "string" ? value : "";
 }
 
-function evaluateModelProtection({ config, event, currentModelId, isDelayedStartupModel, lifecycleProtected }) {
+function isFusionTier(tierId, catalog) {
+    if (!tierId || typeof tierId !== "string") return false;
+    const tiers = catalog?.auto?.tiers;
+    if (Array.isArray(tiers)) {
+        const entry = tiers.find((t) => t && t.id === tierId);
+        if (entry) return Boolean(entry.fusionTier || entry.type === "fusion");
+    }
+    return tierId === "hydrafusion" || tierId === "hydrafusion-max";
+}
+
+function sourceModelMatchesOverride(overrideModels, sourceModel, { event, current, catalog } = {}) {
+    if (overrideModels.includes(sourceModel)) return true;
+    if (!overrideModels.includes("fusion")) return false;
+    if (sourceModel === "hydrafusion" || sourceModel === "hydrafusion-max") return true;
+    const tiers = catalog?.auto?.tiers;
+    if (Array.isArray(tiers) && tiers.some((t) => t && t.id === sourceModel && t.type === "fusion")) {
+        return true;
+    }
+    if (sourceModel === "auto") {
+        if (event?.data?.fusionTier || current?.fusionTier || current?.pendingFusionTier) return true;
+        const candidateTiers = [
+            event?.data?.autoTier,
+            current?.autoTier,
+            current?.pendingAutoTier,
+            current?.activatingAutoTier,
+        ];
+        if (candidateTiers.some((tierId) => isFusionTier(tierId, catalog))) return true;
+    }
+    return false;
+}
+
+function evaluateModelProtection({
+    config,
+    event,
+    currentModelId,
+    current = null,
+    catalog = null,
+    isDelayedStartupModel,
+    lifecycleProtected,
+}) {
     if (lifecycleProtected) {
         return { allowed: false, sourceModel: extractEventModel(event) || currentModelId || "", markProtected: false };
     }
     const sourceModel = extractEventModel(event) || (typeof currentModelId === "string" ? currentModelId : "");
     if (!sourceModel) return { allowed: true, sourceModel: "" };
-    if (config.overrideModels.includes(sourceModel)) return { allowed: true, sourceModel };
+    if (sourceModelMatchesOverride(config.overrideModels, sourceModel, { event, current, catalog })) {
+        return { allowed: true, sourceModel };
+    }
     if (config.unmatchedModelBehavior === "override") return { allowed: true, sourceModel };
     if (isDelayedStartupModel && config.overrideModels.length === 0) return { allowed: true, sourceModel };
     return { allowed: false, sourceModel, markProtected: !isDelayedStartupModel };
@@ -138,11 +179,14 @@ async function applyModel(session, config, {
 } = {}) {
     if (!shouldApplyModel()) return { status: "skipped_manual_model" };
     const eventSourceModel = extractEventModel(event);
+    const needsRuntimeFusionCheck = eventSourceModel === "auto" &&
+        config.overrideModels.includes("fusion") &&
+        !config.overrideModels.includes("auto");
     if (protectModel) {
         if (lifecycleProtected) {
             return { status: "skipped_protected_model", sourceModel: eventSourceModel };
         }
-        if (eventSourceModel) {
+        if (eventSourceModel && !needsRuntimeFusionCheck) {
             const check = evaluateModelProtection({
                 config, event, currentModelId: "", isDelayedStartupModel, lifecycleProtected: false,
             });
@@ -158,9 +202,15 @@ async function applyModel(session, config, {
     if (!shouldApplyModel()) return { status: "skipped_manual_model" };
     const current = await session.rpc.model.getCurrent();
     if (!shouldApplyModel()) return { status: "skipped_manual_model" };
-    if (protectModel && !eventSourceModel) {
+    if (protectModel && (!eventSourceModel || needsRuntimeFusionCheck)) {
         const check = evaluateModelProtection({
-            config, event, currentModelId: current.modelId || "", isDelayedStartupModel, lifecycleProtected: false,
+            config,
+            event,
+            currentModelId: current.modelId || "",
+            current,
+            catalog,
+            isDelayedStartupModel,
+            lifecycleProtected: false,
         });
         if (!check.allowed) {
             if (check.markProtected) onProtectedModel();
@@ -364,7 +414,11 @@ export function createLifecycle({ session, store, receiptPath, report }) {
                 }
                 if (!claimed) {
                     const eventModel = extractEventModel(event);
-                    if (eventModel && hasModelOverride(lifecycle.config)) {
+                    const ambiguousFusionAuto = eventModel === "auto" &&
+                        lifecycle.config.overrideModels.includes("fusion") &&
+                        !lifecycle.config.overrideModels.includes("auto") &&
+                        !event.data?.autoTier && !event.data?.fusionTier;
+                    if (eventModel && hasModelOverride(lifecycle.config) && !ambiguousFusionAuto) {
                         const check = evaluateModelProtection({
                             config: lifecycle.config,
                             event,
